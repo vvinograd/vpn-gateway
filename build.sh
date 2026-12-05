@@ -7,6 +7,16 @@ V=$(head -1 VERSION.in | tr -d '[:space:]')
 [[ "$V" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Неверная версия в VERSION.in: $V"; exit 1; }
 sed -i -E "s/^BOT_VERSION = '[^']*'/BOT_VERSION = '$V'/" vpnbot.py
 python3 -m py_compile vpnbot.py src/vpngw.py
+# одно имя функции дважды — вторая молча подменяет первую (так в 2.9 сломалась проверка здоровья шлюза)
+python3 - <<'PYCHECK'
+import ast, collections, sys
+for f in ('vpnbot.py', 'src/vpngw.py'):
+    names = [n.name for n in ast.parse(open(f, encoding='utf-8').read()).body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    dup = [k for k, v in collections.Counter(names).items() if v > 1]
+    if dup:
+        sys.exit(f'{f}: функция объявлена дважды: {", ".join(dup)}')
+PYCHECK
 bash -n server/install-vless.sh
 b64() { gzip -9c "$1" | base64 -w0; }
 {

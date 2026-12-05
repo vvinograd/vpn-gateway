@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.9.33'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.9.35'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import hashlib
@@ -9640,7 +9640,7 @@ def svcmon_cfg():
     return state.setdefault('svcmon', {'on': False, 'res': {}})
 
 
-def svc_probe(url):
+def svcmon_probe(url):
     """(ok, мс, текст). Любой HTTP-ответ сервиса — доступен (502–504 — это mihomo не смог соединиться)."""
     t0 = time.time()
     try:
@@ -9665,7 +9665,7 @@ def svcmon_tick(force=False):
         return
     res = {}
     for key, name, url in SVCMON:
-        res[key] = svc_probe(url)
+        res[key] = svcmon_probe(url)
     msgs = []
     with lock:
         c['ts'] = time.time()
@@ -10927,6 +10927,11 @@ def handle_callback(cq):
         return
     if not is_admin(uid):
         tg('answerCallbackQuery', callback_query_id=cq['id'], text='⛔ Нет доступа')
+        return
+    if data.startswith(OWNER_ONLY) and not is_owner(uid):
+        # раньше бот молча открывал главное меню — казалось, что кнопка не работает
+        tg('answerCallbackQuery', callback_query_id=cq['id'], show_alert=True,
+           text='🔒 Это может только владелец бота — тот, чей Telegram ID указан при установке шлюза.')
         return
     tg('answerCallbackQuery', callback_query_id=cq['id'])
     if data == 'noop':
