@@ -18,6 +18,11 @@ for f in ('vpnbot.py', 'src/vpngw.py'):
         sys.exit(f'{f}: функция объявлена дважды: {", ".join(dup)}')
 PYCHECK
 bash -n server/install-vless.sh
+# автотесты бота (≈1 мин); SKIP_TESTS=1 ./build.sh — пропустить, но выпуск без них не собирать
+if [ -z "${SKIP_TESTS:-}" ]; then
+    echo "Автотесты…"
+    python3 tests/run.py || { echo "Тесты не прошли — install.sh не собран"; exit 1; }
+fi
 b64() { gzip -9c "$1" | base64 -w0; }
 {
   sed -n '1,/^#@PAYLOADS@$/p' src/install.sh | sed '$d' | sed "s/^GW_VERSION=\"__VERSION__\"/GW_VERSION=\"$V\"/"

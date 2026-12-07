@@ -111,6 +111,12 @@ After installation, the management menu opens with `sudo vpngw-setup`.
    (Yandex.Disk, Google Drive, direct) or SFTP, then the backup password.
 3. The wizard asks about the bot (same or new), email, subscription HWID and the address for clients.
 4. Point the router's port forward to the new server and turn the old one off.
+5. If client configs contained an IP rather than a domain: 👥 Клиенты → 🌐 Адрес shows who needs new configs and
+   mails them.
+
+A secondary gateway moves straight from the main bot: Gateways → Manage → gateway → "🚚 Переезд" → the new
+server's address and root password (or SSH key). The bot does the rest and checks the result. The main gateway
+pulls encrypted backups of all secondary gateways every night (keeps 3), so a move works even if the old server is gone.
 
 ## Routing
 
@@ -251,6 +257,8 @@ one last.
 - Phone: the WireGuard app → "+" → "Scan QR code" (AmneziaWG works too).
 - Computer: WireGuard from [wireguard.com](https://www.wireguard.com/install/) → "Import tunnels from file".
 - Each client can have an access period and a monthly traffic limit; it is disabled automatically when they run out.
+- Search by name, email, VPN address or key prefix; "💤 inactive" lists clients idle for 30+ days (disable or
+  delete them all; weekly summary). A key that seems shared by several people is flagged.
 
 If the gateway is behind a router, forward the WireGuard UDP port (51820 by default) to it.
 

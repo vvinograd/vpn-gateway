@@ -55,6 +55,29 @@ die() {
 # повторяет вопрос, пока пользователь не ответит или не прервёт установку
 need() { local v; while :; do v=$("$@") && { echo "$v"; return; }; cancel; done; }
 
+# Установка без вопросов (переезд из главного бота: --restore-auto). Вместо окон — ответы по умолчанию:
+# в меню — первый пункт (или MENU_DEFAULT), в полях — предложенное значение, на «Да/Нет» — «Нет», кроме
+# подтверждений, без которых переезд невозможен. Всё, что показали бы окна, пишется в журнал.
+if [ -n "${VPNGW_AUTO:-}" ]; then
+    AUTO_YES='^(Версия копии|На сервере уже есть шлюз|Внимание)$'
+    msg()  { log "[авто] $1: $(printf '%b' "$2" | tr '\n' ' ' | cut -c1-400)"; }
+    ask()  { if [[ "$1" =~ $AUTO_YES ]]; then log "[авто] $1: да"; return 0; fi; log "[авто] $1: нет"; return 1; }
+    info() { log "== $1"; echo "== $1"; }
+    inp()  { local v=$3
+             case $1 in
+                 "Часовой пояс") [ -n "${AUTO_TZ:-}" ] && v=$AUTO_TZ ;;
+                 "Файл копии")   [ -n "${AUTO_FILE:-}" ] && v=$AUTO_FILE ;;
+             esac
+             log "[авто] $1: $v"; printf '%s' "$v"; }
+    pwd_() { printf '%s' "${AUTO_PW:-}"; }
+    menu() { shift 3; local v=${MENU_DEFAULT:-$1}; log "[авто] выбор: $v"; printf '%s' "$v"; }
+    radio() { shift 3; local k=''; while [ $# -ge 3 ]; do [ "$3" = ON ] && { k=$1; break; }; shift 3; done
+              printf '%s' "$k"; }
+    cancel() { log "ОТМЕНА (без вопросов)"; echo "ОТМЕНА" >&2; kill -TERM "$MAINPID"; exit 1; }
+    die() { log "ОШИБКА: $1"; echo "ОШИБКА: $1"; trap - TERM; kill -TERM "$MAINPID" 2>/dev/null; exit 1; }
+    clear() { :; }
+fi
+
 save_conf() {   # KEY VALUE
     mkdir -p "$CONF_DIR"; touch "$CONF"; chmod 600 "$CONF"
     grep -v "^$1=" "$CONF" >"$TMP/c" 2>/dev/null; printf '%s=%q\n' "$1" "$2" >>"$TMP/c"; cat "$TMP/c" >"$CONF"
@@ -903,6 +926,10 @@ step_lan2() {   # $1 = menu — вызвано из меню vpngw-setup (спр
         cur_if=$(grep -oP '^LAN2_IF=\K.*' "$LAN2_CONF"); cur_addr=$(grep -oP '^LAN2_ADDR=\K.*' "$LAN2_CONF")
     fi
     mapfile -t ifs < <(lan2_ifaces)
+    if [ -n "$cur_if" ] && [ -n "${VPNGW_AUTO:-}" ] && [ ! -e "/sys/class/net/$cur_if" ]; then
+        log "[авто] второго порта $cur_if на этом сервере нет — раздачу через него выключаю"
+        lan2_off; return 0
+    fi
     if [ -n "$cur_if" ]; then
         c=$(need menu "Второй сетевой порт" "Сейчас: порт $cur_if, адрес $cur_addr.\nРоутер за этим портом получает интернет через шлюз." 14 \
             keep "Оставить как есть" \
@@ -1625,6 +1652,17 @@ fi
 if [ "${1:-}" = "--rollback" ]; then
     [ "$(id -u)" -eq 0 ] || { echo "нужен root"; exit 1; }
     rollback "${2:-}"; exit $?
+fi
+if [ "${1:-}" = "--restore-auto" ]; then
+    [ "$(id -u)" -eq 0 ] || { echo "нужен root"; exit 1; }
+    [ -n "${VPNGW_AUTO:-}" ] && [ -n "${AUTO_PW:-}" ] && [ -s "${2:-}" ] \
+        || { echo "использование: VPNGW_AUTO=1 AUTO_PW=пароль bash install.sh --restore-auto файл.vpngw"; exit 1; }
+    AUTO_FILE=$2
+    preflight
+    restore_install
+    echo "== Готово"
+    cat "$SUMMARY" 2>/dev/null
+    exit 0
 fi
 preflight
 if [ -f "$CONF_DIR/installed" ]; then

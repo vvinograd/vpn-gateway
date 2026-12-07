@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.9.35'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.10'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import hashlib
@@ -114,7 +114,7 @@ AUTO_GROUP = 'AUTO'
 WG_IF = 'wg0'
 WG_CONF = f'/etc/wireguard/{WG_IF}.conf'
 LAN2_CONF = '/etc/vpngw/lan2.conf'   # второй сетевой порт («шлюз в разрыв»), настраивает vpngw-setup
-PEERS_PAGE = 8
+PEERS_PAGE = 12
 WATCH_EVERY = 30          # как часто проверять состояние, сек
 TRAFFIC_EVERY = 60        # как часто учитывать трафик, сек
 WG_STALE = 210            # туннель считается упавшим, если рукопожатия не было дольше, сек
@@ -162,6 +162,7 @@ NOTIFY_KINDS = [
     ('zapret', '🚀 zapret: сервисы напрямую и их переход на VPN'),
     ('os', '🐧 Обновления Ubuntu и Xray, ночная перезагрузка'),
     ('svc', '🩺 Монитор сервисов через VPN'),
+    ('block', '🚧 Похоже на блокировку: клиенты пропали, адрес недоступен из России'),
 ]
 UI_FILE = '/var/lib/vpnbot/ui.json'      # чистый чат: живое меню, отправленные сообщения, таймеры удаления
 CLEAN_DEFAULTS = {'files': 3600, 'backup': 86400, 'notif': 86400}
@@ -736,16 +737,89 @@ def fit_text(text, limit=TG_TEXT_MAX):
     return styled(out, d) if d else out
 
 
-def smtp_connect(cfg):
+# Многие хостеры (Timeweb Cloud, Selectel, Vultr…) закрывают исходящие почтовые порты 465/587. Тогда письма
+# уходят через VPN-сервер: SOCKS-вход mihomo для диагностики (он всегда ведёт в VPN, мимо правил «напрямую»).
+mail_rt = {'via': None, 'ts': 0}
+
+
+def recv_exact(sk, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sk.recv(n - len(buf))
+        if not chunk:
+            raise OSError('соединение закрыто')
+        buf += chunk
+    return buf
+
+
+def vpn_sock(host, port, timeout):
+    """TCP-соединение с host:port через VPN-сервер (SOCKS5-вход mihomo, без авторизации)."""
+    sk = socket.create_connection(('127.0.0.1', PROBE_PORT), timeout=timeout)
+    try:
+        sk.sendall(b'\x05\x01\x00')
+        if recv_exact(sk, 2) != b'\x05\x00':
+            raise OSError('SOCKS: вход отказал')
+        hb = host.encode('idna')
+        sk.sendall(b'\x05\x01\x00\x03' + bytes([len(hb)]) + hb + int(port).to_bytes(2, 'big'))
+        r = recv_exact(sk, 4)
+        if r[1] != 0:
+            raise OSError(f'SOCKS: сервер не соединился (код {r[1]})')
+        n = 4 if r[3] == 1 else 16 if r[3] == 4 else recv_exact(sk, 1)[0]
+        recv_exact(sk, n + 2)
+        return sk
+    except Exception:
+        sk.close()
+        raise
+
+
+class SMTPviaVPN(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        return vpn_sock(host, port, timeout)
+
+
+class SMTPSSLviaVPN(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        return self.context.wrap_socket(vpn_sock(host, port, timeout), server_hostname=self._host)
+
+
+def smtp_open(cfg, via):
     ctx = ssl.create_default_context()
     port = int(cfg.get('port', 465))
+    vpn = via == 'vpn'
     if port == 465:
-        s = smtplib.SMTP_SSL(cfg['host'], port, context=ctx, timeout=20)
+        s = (SMTPSSLviaVPN if vpn else smtplib.SMTP_SSL)(cfg['host'], port, context=ctx, timeout=20 if vpn else 12)
     else:
-        s = smtplib.SMTP(cfg['host'], port, timeout=20)
+        s = (SMTPviaVPN if vpn else smtplib.SMTP)(cfg['host'], port, timeout=20 if vpn else 12)
         s.starttls(context=ctx)
-    s.login(cfg['user'], cfg['pass'])
     return s
+
+
+def smtp_connect(cfg):
+    """Сначала напрямую; если хостер не пускает к почтовому серверу — через VPN. Удачный путь запоминается на
+    сутки, чтобы не ждать таймаут каждый раз. Ошибку логина/пароля не обходим — она одинакова на любом пути."""
+    order = ['vpn', 'direct'] if mail_rt['via'] == 'vpn' and time.time() - mail_rt['ts'] < 86400 else ['direct', 'vpn']
+    if not probe_on(vpn()):
+        order = ['direct']
+    errs = []
+    for via in order:
+        try:
+            s = smtp_open(cfg, via)
+        except (OSError, smtplib.SMTPException) as ex:
+            errs.append(f'{"через VPN" if via == "vpn" else "напрямую"}: {ex or type(ex).__name__}')
+            continue
+        try:
+            s.login(cfg['user'], cfg['pass'])
+        except Exception:
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise
+        if mail_rt['via'] != via:
+            log('почта:', 'через VPN (хостер не пускает к почтовому серверу напрямую)' if via == 'vpn' else 'напрямую')
+        mail_rt.update(via=via, ts=time.time())
+        return s
+    raise RuntimeError('; '.join(errs) or 'нет соединения с почтовым сервером')
 
 
 def send_mail(subject, body, to=None, html_body=None, attachments=(), inline=()):
@@ -2088,7 +2162,7 @@ def scr_diag(uid, note=''):
     if bad:
         kb.append([btn('🧹 Забыть плохие серверы', 'diag:forget')])
     kb.append([btn('🩺 Что случалось', 'inc'), btn('🧪 Проверить всё', 'inc:now')])
-    kb.append([btn('📡 Монитор сервисов и шторм', 'svm')])
+    kb.append([btn('📡 Монитор сервисов и шторм', 'svm'), btn('🚧 Сторож блокировок', 'blk')])
     kb.append([btn('🔄 Обновить', 'diag'), btn('⬅️ Управление', 'manage')])
     return '\n'.join(lines), kb
 
@@ -2935,9 +3009,36 @@ def wg_server_pub():
     return run(['wg', 'show', WG_IF, 'public-key'], 5).stdout.strip()
 
 
+def ep_mark(p, proto, host):
+    """Запомнить, с каким адресом выдан конфиг: после переезда видно, у кого в конфиге старый IP."""
+    if (p.get('ep_host') or {}).get(proto) != host:
+        with lock:
+            p.setdefault('ep_host', {})[proto] = host
+            save_state()
+
+
+def ep_stale():
+    """(со старым адресом, с IP при заданном домене, неизвестно) — списки ключей клиентов."""
+    e = wg_eps()
+    cur = {x for x in (e.get('domain'), e.get('ip')) if x}
+    old, by_ip, unknown = [], [], []
+    for pub, p in wg_state()['peers'].items():
+        if not p['enabled'] or (p['kind'] == 'mikrotik' and (p.get('mt') or {}).get('local')):
+            continue
+        hosts = [(p.get('ep_host') or {}).get(k) for k in peer_protos(p)]
+        if not any(hosts):
+            unknown.append(pub)
+        elif any(x and x not in cur for x in hosts):
+            old.append(pub)
+        elif e.get('domain') and any(x and IP_RE.match(x) for x in hosts):
+            by_ip.append(pub)
+    return old, by_ip, unknown
+
+
 def wg_client_conf(pub, via=None):
     p = wg_state()['peers'][pub]
     host, port = wg_endpoint(via).rsplit(':', 1)
+    ep_mark(p, 'wg', host)
     if p['kind'] == 'mikrotik':
         return mt_conf(p, via)
     return '\n'.join([
@@ -3324,6 +3425,7 @@ def awg_client_conf(pub, via=None):
     p = wg_state()['peers'][pub]
     x, a = p['awg'], awg_cfg()
     host = wg_endpoint(via).rsplit(':', 1)[0]
+    ep_mark(p, 'awg', host)
     pc = p['kind'] == 'pc'
     lines = ['[Interface]', f'PrivateKey = {x["priv"]}', f'Address = {awg_ip(p)}/32', f'DNS = {awg_net()}.53',
              'MTU = 1280']
@@ -3488,6 +3590,7 @@ def vless_link(pub, via=None):
     p = wg_state()['peers'][pub]
     v = vless_cfg()
     host = wg_endpoint(via).rsplit(':', 1)[0]
+    ep_mark(p, 'vless', host)
     qs = urllib.parse.urlencode({'encryption': 'none', 'flow': 'xtls-rprx-vision', 'security': 'reality',
                                  'sni': vless_sni(), 'fp': 'chrome', 'pbk': v['pub'],
                                  'sid': v['sid'], 'type': 'tcp'})
@@ -3621,6 +3724,16 @@ def vless_tick():
                 wg_state()['peers'][pub].setdefault('eps', {})['vless'] = [md['sourceIP'], now]
     proto_rt['vl_conns'] = seen
     proto_rt['vl_active'] = active
+    try:
+        ips = {}
+        for c in conns:
+            md = c.get('metadata') or {}
+            pub_ = users.get(md.get('inboundUser') or '')
+            if pub_ and md.get('sourceIP'):
+                ips.setdefault(pub_, set()).add(md['sourceIP'])
+        share_vless(ips, now)
+    except Exception:
+        log('share_vless:', traceback.format_exc())
     dt = now - (proto_rt.get('vl_ts') or now)
     proto_rt['vl_ts'] = now
     proto_rt['vl_rate'] = {pub: (d[0] / dt, d[1] / dt) for pub, d in delta.items()} if dt > 0 else {}
@@ -4471,6 +4584,8 @@ def scr_email(uid, note=''):
              '📨 Получатели: ' + (h(', '.join(e['to'])) if e['to'] else 'не заданы')]
     if e['enabled'] and (not cfg.get('host') or not e['to']):
         lines.append('⚠️ Письма не уходят: ' + ('настройте отправителя' if not cfg.get('host') else 'добавьте получателя'))
+    if mail_rt['via'] == 'vpn':
+        lines.append('↪️ Письма уходят через VPN-сервер: хостер этого сервера закрыл почтовые порты.')
     if e.get('last_error'):
         lines.append(f'⚠️ Последняя ошибка: <code>{h(e["last_error"][:200])}</code>')
     lines += ['', 'Ниже — какие события отправлять на почту.',
@@ -8438,6 +8553,8 @@ def peer_badges(p):
     if p.get('limit'):
         u = peer_usage(p)['month']
         out.append(f'📊 {fmt_bytes(u[0] + u[1])}/{fmt_bytes(p["limit"])}')
+    if shared_line(p):
+        out.append('👥 ключ у нескольких?')
     return (' · ' + ' · '.join(out)) if out else ''
 
 
@@ -8447,6 +8564,8 @@ def peer_status(p, lv):
             return '⌛', 'срок истёк'
         if p.get('off_reason') == 'limit':
             return '🚫', 'лимит трафика исчерпан'
+        if p.get('off_reason') == 'idle':
+            return '💤', 'выключен: долго не подключался'
         return '⏸', 'выключен'
     if not lv or lv['age'] is None:
         return '⚪', 'ещё не подключался'
@@ -8500,6 +8619,8 @@ def scr_wg(uid, note='', page=0):
     if is_owner(uid):
         kb.append([btn('🌐 Адрес для подключения', 'wgep'), btn('🧩 Протоколы', 'prt')])
     kb.append([btn('📊 Статистика клиентов', 'wgstat'), btn('📶 По операторам', 'wgops')])
+    n_idle = len(idle_peers())
+    kb.append([btn('🔎 Найти', 'wgfind'), btn('💤 Неактивные' + (f' ({n_idle})' if n_idle else ''), 'wgidle')])
     if is_owner(uid):
         n, letters, _ = mass_count()
         if n:
@@ -8526,6 +8647,8 @@ def scr_wg_peer(uid, pub, note=''):
         lines.append(f'Подключён с: <code>{h(lv["endpoint"])}</code>' + (f' · {h(op)}' if op else ''))
     if len(peer_protos(p)) > 1 or p.get('wg_off'):
         lines.append('Протоколы: ' + ' · '.join(f'{PROTO_ICON[k]} {PROTO_RU[k]}' for k in peer_protos(p)))
+    if shared_line(p):
+        lines.append(shared_line(p))
     u = peer_usage(p)
     lines.append('')
     lines.append(f'📊 Трафик: сегодня {fmt_bytes(sum(u["today"]))}, за месяц {fmt_bytes(sum(u["month"]))}, '
@@ -8647,9 +8770,22 @@ def scr_wg_ep(uid, note=''):
              f'action=dst-nat to-addresses={lan_ip() or "IP-шлюза"} to-ports={gw_listen_port()} comment="vpn-gateway wg"</code>',
              '',
              'Уже выданные конфиги сами не меняются: после смены адреса разошлите их заново.']
+    old, by_ip, unknown = ep_stale()
+    if old or by_ip or unknown:
+        lines += ['', '<b>Что вписано в выданные конфиги:</b>']
+        if old:
+            lines.append(f'⚠️ Старый адрес (не совпадает с нынешними): {len(old)} — '
+                         + h(', '.join(wg_state()['peers'][x]['name'] for x in old[:8])) + ('…' if len(old) > 8 else ''))
+        if by_ip:
+            lines.append(f'🔢 IP вместо домена: {len(by_ip)} — при смене IP у них перестанет работать')
+        if unknown:
+            lines.append(f'❔ Неизвестно (выданы до версии 2.10): {len(unknown)}')
     if note:
         lines += ['', note]
     kb = [[btn('✏️ Домен', 'wgepd'), btn('✏️ IP', 'wgepi')]]
+    fix = [x for x in old + by_ip if mass_target(wg_state()['peers'][x])]
+    if fix:
+        kb.append([btn(f'📧 Разослать им новые конфиги ({len(fix)})', 'wgepmo')])
     if dom:
         kb.append([btn('🔎 Проверить домен', 'wgepc')] + ([btn('🗑 Убрать домен', 'wgepx:d')] if ip else []))
     if ip and dom:
@@ -8714,9 +8850,9 @@ def mass_count():
     return n, sum(by.values()), by
 
 
-def wg_mass(uid, chat, mid, via):
-    """Разослать всем клиентам с почтой новые конфиги."""
-    todo = [(pub, p, k) for pub, p in wg_state()['peers'].items() for k in mass_protos(p)]
+def wg_mass(uid, chat, mid, via, only=None):
+    """Разослать клиентам с почтой новые конфиги (only — только этим)."""
+    todo = [(pub, p, k) for pub, p in wg_state()['peers'].items() for k in mass_protos(p) if only is None or pub in only]
     ok, bad = [], []
     for i, (pub, p, k) in enumerate(todo, 1):
         edit(chat, mid, f'📧 Рассылаю конфиги: {i} из {len(todo)}…\n{PROTO_ICON[k]} {h(p["name"])} → {h(p["mail"])}')
@@ -9480,7 +9616,7 @@ def scr_wg_ops(uid):
         lines += ['', '🕶 <b>Качество VLESS за сутки</b> (доля соединений, где данные перестали доходить до клиента):']
         lines += [x for _, x in sorted(qrows, reverse=True)[:10]]
     lines += ['', '<i>Цифры: на связи сейчас / подключались. Оператор определяется по IP через RIPEstat.</i>']
-    return '\n'.join(lines), [[btn('🔄 Обновить', 'wgops'), btn('⬅️ Клиенты', 'wg')]]
+    return '\n'.join(lines), [[btn('🚧 Сторож блокировок', 'blk')], [btn('🔄 Обновить', 'wgops'), btn('⬅️ Клиенты', 'wg')]]
 
 
 def ping_ok(ip, iface=None, n=3):
@@ -9884,13 +10020,989 @@ def chain_line(i):
     return '🔗 ' + ' → '.join(f'{"✅" if ok else "❌" if ok is False else "❔"} {n}' for ok, n in parts)
 
 
-SCREENS = {'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
+# ---------------- сторож блокировок ----------------
+# 1) «Клиенты пропали»: бот помнит, сколько клиентов обычно на связи в этот час (будни и выходные отдельно), по
+#    протоколам и операторам. Если сейчас намного меньше обычного — похоже, что режут: уведомление с разбивкой.
+# 2) «Доступен ли адрес из России»: раз в полчаса узлы check-host.net в России и за границей пробуют достучаться до
+#    TCP-портов шлюза (SSH, VLESS). Из-за границы отвечает, из России нет — адрес ограничили.
+BLOCK_EVERY = 300                # замер «кто на связи» раз в 5 минут
+BLOCK_LOW = 0.35                 # «пропали»: на связи меньше 35 % обычного…
+BLOCK_BACK = 0.7                 # …«вернулись»: снова 70 % обычного
+BLOCK_MIN = 4                    # обычно на связи хотя бы столько (по оператору — 3), иначе не судим
+BLOCK_LEARN = 12                 # столько замеров в этом часе нужно, чтобы бот знал «обычное» (~2 дня)
+CH_API = 'https://check-host.net'
+CH_EVERY = 1800
+block_rt = {'ts': 0, 'low': {}, 'ch_ts': 0, 'ch_bad': 0, 'nodes': None, 'nodes_ts': 0, 'busy': False}
+
+
+def block_cfg():
+    c = state.setdefault('block', {})
+    for k, v in (('watch', True), ('ext', True), ('base', {}), ('alert', {}), ('ext_res', None), ('ext_alert', False)):
+        c.setdefault(k, v)
+    return c
+
+
+def block_slot(now=None):
+    t = time.localtime(now)
+    return f'{"we" if t.tm_wday >= 5 else "wd"}{t.tm_hour:02d}'
+
+
+def block_key_ru(key):
+    proto, _, op = key.partition('|')
+    name = 'все клиенты' if proto == 'all' else PROTO_RU.get(proto, proto)
+    return f'{name} · {op}' if op else name
+
+
+def online_groups():
+    """Кто на связи сейчас: {'all': n, 'wg': n, 'awg': n, 'vless': n, 'wg|МТС': n, …}"""
+    live = peers_live()
+    out = {'all': 0}
+    for pub, p in wg_state()['peers'].items():
+        if not p['enabled'] or p['kind'] == 'mikrotik':
+            continue
+        by = (live.get(pub) or {}).get('by') or {}
+        on = False
+        for k, x in by.items():
+            if x.get('age') is None or x['age'] >= WG_STALE:
+                continue
+            on = True
+            out[k] = out.get(k, 0) + 1
+            ip = (x.get('endpoint') or '').rsplit(':', 1)[0].strip('[]')
+            op = ip_operator(ip, fetch=False) if ip else ''
+            if op and op != 'локальная сеть':
+                out[f'{k}|{op}'] = out.get(f'{k}|{op}', 0) + 1
+        out['all'] += on
+    for k in peer_proto_keys():
+        out.setdefault(k, 0)
+    return out
+
+
+def peer_proto_keys():
+    keys = set()
+    for p in wg_state()['peers'].values():
+        if p['enabled'] and p['kind'] != 'mikrotik':
+            keys.update(peer_protos(p))
+    return keys
+
+
+def block_usual(key, slot=None):
+    b = (block_cfg()['base'].get(key) or {}).get(slot or block_slot())
+    return b[0] if b and b[1] >= BLOCK_LEARN else None
+
+
+def block_tick(now=None):
+    """Замер раз в 5 минут: обновить «обычное» и проверить, не пропали ли клиенты."""
+    now = now or time.time()
+    c = block_cfg()
+    try:
+        wg_live()                                   # сам WireGuard не работает — это не блокировка, молчим
+        cur = online_groups()
+    except Exception:
+        return
+    slot = block_slot(now)
+    low, back = [], []
+    with lock:
+        base = c['base']
+        keys = set(cur) | {k for k in base if (base[k].get(slot) or [0, 0])[1] >= BLOCK_LEARN}
+        for key in keys:
+            n = cur.get(key, 0)
+            b = base.setdefault(key, {}).setdefault(slot, [float(n), 0])
+            usual = b[0] if b[1] >= BLOCK_LEARN else None
+            need = 3 if '|' in key else BLOCK_MIN
+            alerted = key in c['alert']
+            if usual is not None and usual >= need and n <= usual * BLOCK_LOW:
+                block_rt['low'][key] = block_rt['low'].get(key, 0) + 1
+                if block_rt['low'][key] >= 2 and not alerted:
+                    low.append((key, usual, n))
+                continue                            # во время провала «обычное» не учим
+            block_rt['low'].pop(key, None)
+            if alerted:
+                if usual is None or n >= usual * BLOCK_BACK:
+                    back.append((key, usual, n))
+                else:
+                    continue
+            b[0] = b[0] * 0.85 + n * 0.15
+            b[1] = min(b[1] + 1, 10_000)
+            base[key]['seen'] = now
+        for key in [k for k, v in base.items() if now - v.get('seen', now) > 30 * 86400]:
+            del base[key]
+        for key, usual, n in low:
+            c['alert'][key] = now
+        for key, usual, n in back:
+            c['alert'].pop(key, None)
+        save_state()
+    if low:
+        block_notify_low(low, cur)
+    if back:
+        lines = [f'• {h(block_key_ru(k))}: на связи {n}' + (f' (обычно ~{u:.0f})' if u else '') for k, u, n in back]
+        add_event('Клиенты вернулись: ' + ', '.join(block_key_ru(k) for k, _, _ in back))
+        notify('block', '🟢 <b>Клиенты вернулись</b>\n\n' + '\n'.join(lines))
+
+
+def block_notify_low(low, cur):
+    keys = {k for k, _, _ in low}
+    lines = [f'• {h(block_key_ru(k))}: на связи {n}, обычно в это время ~{u:.0f}' for k, u, n in low]
+    protos = [k for k in keys if '|' not in k and k != 'all']
+    alive = [k for k in ('wg', 'awg', 'vless') if k not in keys and cur.get(k, 0) and (block_usual(k) or 0) >= 1]
+    if 'all' in keys:
+        why = ('Пропали почти все клиенты сразу. Похоже, ограничили адрес шлюза (как бывает у хостеров) или у хостера '
+               'сбой сети. Проверьте «🚧 Сторож блокировок → проверить из России»; если адрес недоступен из России — '
+               'переезд на другой сервер из копии.')
+    elif protos and alive:
+        why = (f'Пропал {", ".join(PROTO_RU[k] for k in protos)}, а {", ".join(PROTO_RU[k] for k in alive)} работает — '
+               f'похоже, режут именно этот протокол. Переведите людей на {PROTO_RU[alive[0]]}.')
+    else:
+        ops = sorted({k.split('|', 1)[1] for k in keys if '|' in k})
+        why = (f'Пропадают клиенты у {", ".join(ops)}: похоже, этот оператор режет VPN к шлюзу. Выдайте этим людям '
+               'AmneziaWG или VLESS.' if ops else 'Клиентов заметно меньше обычного.')
+    text = '🚧 <b>Похоже на блокировку: клиенты пропали</b>\n\n' + '\n'.join(lines) + '\n\n' + h(why)
+    add_event('Клиенты пропали: ' + ', '.join(block_key_ru(k) for k in keys))
+    if inc():
+        inc_ev('клиенты пропали: ' + ', '.join(block_key_ru(k) for k in keys))
+    notify('block', text, keep=True)
+
+
+# --- проверка из России через check-host.net ---
+def ch_get(path, timeout=15):
+    req = urllib.request.Request(CH_API + path, headers={'Accept': 'application/json', 'User-Agent': 'vpn-gateway'})
+    last = None
+    for opener in (direct_opener, proxy_opener):
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except Exception as e:
+            last = e
+    raise RuntimeError(f'check-host.net недоступен: {last}')
+
+
+def ch_nodes():
+    """(узлы в России, несколько узлов за границей)"""
+    if block_rt['nodes'] and time.time() - block_rt['nodes_ts'] < 86400:
+        return block_rt['nodes']
+    nodes = (ch_get('/nodes/hosts') or {}).get('nodes') or {}
+    ru = sorted(n for n, v in nodes.items() if (v.get('location') or [''])[0] == 'ru')[:5]
+    fo = sorted(n for n, v in nodes.items() if (v.get('location') or [''])[0] in ('de', 'nl', 'fi', 'fr', 'se', 'pl'))[:3]
+    block_rt['nodes'], block_rt['nodes_ts'] = (ru, fo), time.time()
+    return ru, fo
+
+
+def ch_targets():
+    """Что проверять: только TCP-порты, которые точно должны отвечать снаружи. UDP (WireGuard) так не проверить —
+    он молчит на чужие пакеты, поэтому о нём судит сторож «клиенты пропали»."""
+    out = []
+    lan = lan_ip()
+    try:
+        own = ipaddress.ip_address(lan).is_global
+    except ValueError:
+        own = False
+    ip = lan if own else (vless_scan_ip() or '')
+    if not ip:
+        return '', out
+    if own and port_busy(22) in ('sshd', 'systemd'):
+        out.append(('SSH', 22))
+    if vless_on() and port_busy(vless_cfg()['port']) == 'mihomo':
+        out.append(('VLESS', int(vless_port_ext())))
+    return ip, out
+
+
+def ch_check(ip, port, ru, fo):
+    q_nodes = '&'.join(f'node={n}' for n in ru + fo)
+    r = ch_get(f'/check-tcp?host={ip}:{port}&{q_nodes}')
+    rid = r.get('request_id')
+    if not rid:
+        raise RuntimeError('check-host.net не принял проверку')
+    res = {}
+    for _ in range(6):
+        time.sleep(5)
+        res = ch_get(f'/check-result/{rid}') or {}
+        if all(res.get(n) is not None for n in ru + fo):
+            break
+
+    def ok(n):
+        x = res.get(n)
+        return bool(x and isinstance(x, list) and x[0] and 'time' in x[0])
+    done_ru = [n for n in ru if res.get(n) is not None]
+    done_fo = [n for n in fo if res.get(n) is not None]
+    return sum(ok(n) for n in done_ru), len(done_ru), sum(ok(n) for n in done_fo), len(done_fo)
+
+
+def ch_tick(force=False):
+    c = block_cfg()
+    if not force and (not c['ext'] or time.time() - block_rt['ch_ts'] < CH_EVERY):
+        return
+    if block_rt['busy']:
+        return
+    block_rt['busy'] = True
+    block_rt['ch_ts'] = time.time()
+    try:
+        ip, targets = ch_targets()
+        if not targets:
+            res = {'ts': time.time(), 'ip': ip, 'items': [], 'verdict': 'skip'}
+        else:
+            ru, fo = ch_nodes()
+            items = []
+            for label, port in targets:
+                items.append([label, port] + list(ch_check(ip, port, ru, fo)))
+            blocked = all(it[3] and not it[2] and it[4] for it in items)       # из России 0, из-за границы да
+            dead = all(not it[4] for it in items if it[5])                    # и из-за границы нет
+            verdict = 'blocked' if blocked else 'dead' if dead else 'ok'
+            res = {'ts': time.time(), 'ip': ip, 'items': items, 'verdict': verdict}
+    except Exception as e:
+        res = {'ts': time.time(), 'ip': '', 'items': [], 'verdict': 'err', 'err': str(e)[:200]}
+    finally:
+        block_rt['busy'] = False
+    with lock:
+        c['ext_res'] = res
+        save_state()
+    if res['verdict'] == 'blocked':
+        block_rt['ch_bad'] += 1
+        if block_rt['ch_bad'] >= 2 and not c['ext_alert']:
+            with lock:
+                c['ext_alert'] = True
+                save_state()
+            add_event(f'Адрес шлюза {res["ip"]} недоступен из России')
+            notify('block', f'🚧 <b>Адрес шлюза недоступен из России</b>\n\n{ch_lines(res)}\n\nИз-за границы порты '
+                            'отвечают, из России — нет: адрес, похоже, ограничили. Помогает только переезд на другой '
+                            'адрес: копия → новый сервер → смена A-записи домена.', keep=True)
+    elif res['verdict'] in ('ok', 'skip'):
+        block_rt['ch_bad'] = 0
+        if c['ext_alert'] and res['verdict'] == 'ok':
+            with lock:
+                c['ext_alert'] = False
+                save_state()
+            notify('block', '🟢 <b>Адрес шлюза снова доступен из России</b>\n\n' + ch_lines(res))
+
+
+def ch_lines(res):
+    if not res:
+        return 'ещё не проверялось'
+    if res['verdict'] == 'err':
+        return f'не удалось проверить: {h(res.get("err", ""))}'
+    if res['verdict'] == 'skip':
+        return ('нечего проверять: у шлюза нет своего внешнего адреса, а VLESS выключен (WireGuard так не проверить — '
+                'о нём судит сторож «клиенты пропали»)')
+    out = []
+    for label, port, rok, rn, fok, fn in res['items']:
+        mark = '❌' if rn and not rok and fok else '✅' if rok else '⚠️'
+        out.append(f'{mark} {label} ({res["ip"]}:{port}): из России {rok} из {rn}, из-за границы {fok} из {fn}')
+    return '\n'.join(out)
+
+
+def block_loop():
+    time.sleep(90)
+    while True:
+        try:
+            c = block_cfg()
+            if c['watch'] and time.time() - block_rt['ts'] >= BLOCK_EVERY:
+                block_rt['ts'] = time.time()
+                block_tick()
+            if c['ext']:
+                ch_tick()
+            idle_weekly()
+        except Exception:
+            log('block_loop:', traceback.format_exc())
+        time.sleep(30)
+
+
+def scr_block(uid, note=''):
+    c = block_cfg()
+    slot = block_slot()
+    lines = ['🚧 <b>Сторож блокировок</b>', '',
+             f'<b>1. Клиенты пропали</b>: {"✅ включён" if c["watch"] else "⛔ выключен"}',
+             '<i>Бот помнит, сколько клиентов обычно на связи в этот час (будни и выходные отдельно), и сообщит, если '
+             'их стало намного меньше — с разбивкой по протоколам и операторам.</i>']
+    try:
+        cur = online_groups()
+    except Exception:
+        cur = {}
+    rows = []
+    for key in ['all', 'wg', 'awg', 'vless']:
+        if key not in cur and key != 'all':
+            continue
+        u = block_usual(key, slot)
+        b = (c['base'].get(key) or {}).get(slot) or [0, 0]
+        rows.append(f'• {h(block_key_ru(key))}: сейчас {cur.get(key, 0)}, обычно '
+                    + (f'~{u:.0f}' if u is not None else f'ещё учусь ({b[1]} из {BLOCK_LEARN} замеров)')
+                    + (' 🚧' if key in c['alert'] else ''))
+    lines += rows or ['• клиентов пока нет']
+    ops = sorted(((cur[k], k) for k in cur if '|' in k), reverse=True)[:6]
+    if ops:
+        lines.append('По операторам сейчас: ' + ', '.join(f'{h(block_key_ru(k))} {n}' for n, k in ops))
+    lines += ['', f'<b>2. Доступен ли адрес из России</b>: {"✅ включено" if c["ext"] else "⛔ выключено"}',
+              '<i>Раз в полчаса узлы check-host.net в России и за границей пробуют достучаться до TCP-портов шлюза. '
+              'Из-за границы отвечает, из России нет — адрес ограничили.</i>']
+    res = c.get('ext_res')
+    if block_rt['busy']:
+        lines.append('⏳ Проверяю…')
+    elif res:
+        lines.append(f'Проверено в {time.strftime("%H:%M", time.localtime(res["ts"]))}:')
+        lines.append(ch_lines(res))
+    else:
+        lines.append('ещё не проверялось')
+    if note:
+        lines += ['', note]
+    kb = [[btn('⛔ Выключить 1' if c['watch'] else '✅ Включить 1', 'blk:w'),
+           btn('⛔ Выключить 2' if c['ext'] else '✅ Включить 2', 'blk:e')],
+          [btn('🧪 Проверить из России сейчас', 'blk:now')],
+          [btn('🔄 Обновить', 'blk'), btn('⬅️ Диагностика', 'diag')]]
+    return '\n'.join(lines), kb
+
+
+def handle_blk(uid, data, chat, mid):
+    c = block_cfg()
+    if data in ('blk:w', 'blk:e'):
+        k = 'watch' if data == 'blk:w' else 'ext'
+        with lock:
+            c[k] = not c[k]
+            save_state()
+        add_event(f'{admin_name(uid)}: сторож блокировок ({"клиенты" if k == "watch" else "проверка из России"}) '
+                  + ('включён' if c[k] else 'выключен'))
+        return scr_block(uid)
+    if data == 'blk:now':
+        edit(chat, mid, '🧪 Проверяю доступность адреса из России и из-за границы… (до минуты)')
+        ch_tick(force=True)
+        return scr_block(uid)
+    return scr_block(uid)
+
+
+# ---------------- клиенты: поиск, неактивные, один ключ у нескольких людей ----------------
+IDLE_DAYS = 30
+SHARE_FLAPS = 12                 # за час столько смен сети туда-обратно — ключом пользуются одновременно
+SHARE_OPS = 4                    # за сутки столько разных операторов — ключ, похоже, ходит по рукам
+share_rt = {}                    # ключ клиента → {'net': текущая /24, 'flaps': [(ts, сеть)], 'vl': [ts]}
+
+
+def peer_last_seen(p):
+    """Когда клиент последний раз был на связи (по любому протоколу); 0 — ни разу."""
+    ts = max([x[1] for x in (p.get('eps') or {}).values() if isinstance(x, list) and len(x) > 1] + [0])
+    ts = max(ts, p.get('vl_seen') or 0)
+    days = [d for d, v in (p.get('stats') or {}).items() if v and (v[0] or v[1])]
+    if days:
+        try:
+            ts = max(ts, time.mktime(time.strptime(max(days), '%Y-%m-%d')) + 86399)
+        except ValueError:
+            pass
+    return ts
+
+
+def idle_peers(days=IDLE_DAYS):
+    now = time.time()
+    out = []
+    for pub, p in wg_state()['peers'].items():
+        if not p['enabled'] or p['kind'] == 'mikrotik' or now - p.get('created', 0) < days * 86400:
+            continue
+        seen = peer_last_seen(p)
+        if now - seen >= days * 86400:
+            out.append((pub, p, seen))
+    out.sort(key=lambda x: x[2])
+    return out
+
+
+def scr_wg_idle(uid, days=IDLE_DAYS, note=''):
+    lst = idle_peers(days)
+    lines = [f'💤 <b>Неактивные клиенты: {len(lst)}</b>', '',
+             f'Не подключались {days} дней и дольше (по всем протоколам). Выключенные, MikroTik и созданные недавно не '
+             'учитываются.', '']
+    now = time.time()
+    for pub, p, seen in lst[:40]:
+        ago = 'ни разу' if not seen else f'{int((now - seen) // 86400)} дн. назад'
+        lines.append(f'• {h(p["name"])} · {p["ip"]} · был {ago}' if seen else f'• {h(p["name"])} · {p["ip"]} · ни разу')
+    if len(lst) > 40:
+        lines.append(f'…и ещё {len(lst) - 40}')
+    if not lst:
+        lines.append('Таких нет 👍')
+    if note:
+        lines += ['', note]
+    kb = [[btn(('• ' if d == days else '') + f'{d} дней', f'wgidle:{d}') for d in (30, 60, 90)]]
+    if lst and is_admin(uid):
+        kb.append([btn(f'⏸ Выключить всех ({len(lst)})', f'wgidle:{days}:off')])
+        if is_owner(uid):
+            kb.append([btn(f'🗑 Удалить всех ({len(lst)})', f'wgidle:{days}:del')])
+    kb.append([btn('⬅️ Клиенты', 'wg')])
+    return '\n'.join(lines), kb
+
+
+def handle_wg_idle(uid, data, chat, mid):
+    a = data.split(':')
+    days = int(a[1]) if len(a) > 1 and a[1].isdigit() else IDLE_DAYS
+    act = a[2] if len(a) > 2 else ''
+    lst = idle_peers(days)
+    who = admin_name(uid)
+    if act in ('off', 'del'):
+        if act == 'del' and not is_owner(uid):
+            return scr_wg_idle(uid, days)
+        word = 'выключить' if act == 'off' else 'удалить'
+        tail = ('Ключи сохранятся: включить клиента можно на его экране.' if act == 'off' else
+                'Выданные конфиги перестанут работать навсегда, ключи будут удалены.')
+        return (f'{"⏸" if act == "off" else "🗑"} <b>{word.capitalize()} {len(lst)} неактивных клиентов?</b>\n\n'
+                f'Не подключались {days} дней и дольше. {tail}',
+                [[btn(f'✅ Да, {word}', f'wgidle:{days}:{act}go'), btn('✖️ Отмена', f'wgidle:{days}')]])
+    if act in ('offgo', 'delgo'):
+        if act == 'delgo' and not is_owner(uid):
+            return scr_wg_idle(uid, days)
+        with lock:
+            peers = wg_state()['peers']
+            for pub, p, _ in lst:
+                if act == 'offgo':
+                    p['enabled'] = False
+                    p['off_reason'] = 'idle'
+                else:
+                    peers.pop(pub, None)
+            save_state()
+        errs = peers_apply()
+        n = len(lst)
+        add_event(f'{who} {"выключил" if act == "offgo" else "удалил"} неактивных клиентов: {n}')
+        admin_note(uid, f'{"выключил" if act == "offgo" else "удалил"} неактивных клиентов ({n})')
+        return scr_wg_idle(uid, days, f'✅ {"Выключено" if act == "offgo" else "Удалено"}: {n}'
+                           + (f'\n⚠️ {h("; ".join(errs))}' if errs else ''))
+    return scr_wg_idle(uid, days)
+
+
+def idle_weekly():
+    """Раз в неделю — сводка, если неактивных набралось много."""
+    c = state.setdefault('idle', {})
+    if time.time() - c.get('ts', 0) < 7 * 86400:
+        return
+    lst = idle_peers()
+    with lock:
+        c['ts'] = time.time()
+        save_state()
+    if len(lst) >= 5:
+        notify('billing', f'💤 <b>Неактивных клиентов: {len(lst)}</b>\n\nНе подключались {IDLE_DAYS} дней и дольше: '
+                          + h(', '.join(p['name'] for _, p, _ in lst[:15])) + ('…' if len(lst) > 15 else '')
+                          + '\n\nВыключить разом: 👥 Клиенты → 💤 Неактивные.')
+
+
+def net_of(ip):
+    ip = (ip or '').strip('[]')
+    if ':' in ip and '.' not in ip:
+        return ':'.join(ip.split(':')[:3])
+    return ip.rsplit('.', 1)[0]
+
+
+def share_note(pub, p, by, now=None):
+    """Наблюдение за адресами клиента: WireGuard/AmneziaWG (смены адреса) — из peers_tick."""
+    now = now or time.time()
+    for k in ('wg', 'awg'):
+        x = by.get(k)
+        if not x or x.get('age') is None or x['age'] >= WG_STALE:
+            continue
+        ip = (x.get('endpoint') or '').rsplit(':', 1)[0]
+        if not ip:
+            continue
+        r = share_rt.setdefault(pub, {'net': None, 'flaps': [], 'vl': []})
+        net = net_of(ip)
+        if r['net'] and net != r['net']:
+            r['flaps'].append((now, net))
+        r['net'] = net
+        r['flaps'] = [f for f in r['flaps'] if now - f[0] < 3600]
+        ops = p.setdefault('ops24', {})
+        op = ip_operator(ip, fetch=False) or net
+        ops[op] = now
+        for o in [o for o, t in ops.items() if now - t > 86400]:
+            del ops[o]
+        break
+    share_check(pub, p, now)
+
+
+def share_vless(active_ips, now=None):
+    """VLESS: одновременные соединения одного клиента из разных сетей — из vless_tick."""
+    now = now or time.time()
+    peers = wg_state()['peers']
+    for pub, ips in active_ips.items():
+        nets = {net_of(ip) for ip in ips}
+        r = share_rt.setdefault(pub, {'net': None, 'flaps': [], 'vl': []})
+        if len(nets) >= 2:
+            r['vl'] = [t for t in r['vl'] if now - t < 1800] + [now]
+        if pub in peers:
+            share_check(pub, peers[pub], now)
+
+
+def share_check(pub, p, now):
+    r = share_rt.get(pub) or {}
+    why = ''
+    flaps = r.get('flaps') or []
+    if len(flaps) >= SHARE_FLAPS and len({f[1] for f in flaps}) >= 2:
+        why = f'за час адрес сменился {len(flaps)} раз между разными сетями — одним ключом пользуются одновременно'
+    elif len(r.get('vl') or []) >= 3:
+        why = 'одновременные подключения VLESS из разных сетей'
+    elif len(p.get('ops24') or {}) >= SHARE_OPS:
+        why = f'за сутки подключался через {len(p["ops24"])} разных операторов: ' + ', '.join(sorted(p['ops24']))[:150]
+    if not why:
+        return
+    old = p.get('shared') or {}
+    with lock:
+        p['shared'] = {'ts': now, 'why': why}
+    if now - old.get('note', 0) > 7 * 86400:
+        with lock:
+            p['shared']['note'] = now
+            save_state()
+        add_event(f'Ключ «{p["name"]}», похоже, используют несколько человек')
+        notify('billing', f'👥 <b>Ключом «{h(p["name"])}», похоже, пользуются несколько человек</b>\n\n{h(why)}.\n\n'
+                          'Если это не так (например, один человек с телефоном и ноутбуком на одном ключе) — '
+                          'ничего не делайте. Иначе выключите клиента или выдайте каждому свой.')
+    else:
+        p['shared']['note'] = old.get('note', 0)
+
+
+def shared_line(p):
+    s = p.get('shared')
+    if s and time.time() - s['ts'] < 3 * 86400:
+        return f'⚠️ Похоже, ключом пользуются несколько человек: {h(s["why"])}'
+    return ''
+
+
+def peer_find(q_):
+    q_ = q_.strip().lower()
+    out = []
+    for pub, p in wg_state()['peers'].items():
+        hay = ' '.join([p['name'], p['ip'], p.get('mail') or '', tag(pub)]).lower()
+        if q_ in hay or (p.get('awg') and q_ == awg_ip(p)):
+            out.append((pub, p))
+    out.sort(key=lambda x: x[1]['name'].lower())
+    return out
+
+
+def scr_wg_found(uid, query, res):
+    lines = [f'🔎 <b>Найдено: {len(res)}</b> по «{h(query)}»', '']
+    kb, row = [], []
+    live = peers_live()
+    for pub, p in res[:24]:
+        icon, st = peer_status(p, live.get(pub))
+        lines.append(f'{icon} {KIND_ICON[p["kind"]]} <b>{h(p["name"])}</b> · {p["ip"]} · {st}')
+        row.append(btn(f'{icon} {p["name"]}'[:40], f'wgp:{tag(pub)}'))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+    if len(res) > 24:
+        lines.append(f'…и ещё {len(res) - 24}: уточните запрос')
+    if not res:
+        lines.append('Никого. Ищу по имени, адресу в туннеле и почте.')
+    kb.append([btn('🔎 Искать ещё', 'wgfind'), btn('⬅️ Клиенты', 'wg')])
+    return '\n'.join(lines), kb
+
+
+# ---------------- копии ведомых у главного и переезд шлюза ----------------
+# Главный каждую ночь забирает у ведомых свежую копию по той же связи, через которую ими управляет, и хранит у
+# себя (и в своих местах для копий). Если адрес ведомого заблокируют, копия уже здесь — вытаскивать её не нужно.
+# «🚚 Переезд»: главный заходит на новый сервер по паролю root (или ключу), ставит туда шлюз из последней копии
+# без вопросов, переводит связь на новый адрес и проверяет, что всё поднялось.
+NODE_BK_KEEP = 3
+NODE_BK_HOUR = 4
+node_bk_wait = {}
+mv_rt = {}                       # nid → {'step': текст, 'log': [...], 'done': bool}
+
+
+def node_bk_dir(nid):
+    return os.path.join(BK_DIR, 'nodes', re.sub(r'[^A-Za-z0-9_-]', '', nid))
+
+
+def node_bk_list(nid):
+    d = node_bk_dir(nid)
+    try:
+        names = [n for n in os.listdir(d) if n.endswith('.vpngw')]
+    except FileNotFoundError:
+        return []
+    return sorted(((os.path.join(d, n), os.stat(os.path.join(d, n)).st_mtime) for n in names), key=lambda x: -x[1])
+
+
+def node_bk_pull(nid, timeout=180):
+    """Попросить ведомого сделать копию (паролем автокопий главного) и сохранить её здесь. → (путь, manifest)"""
+    pw = bk_auto_pw()
+    if not pw:
+        raise RuntimeError('в главном боте не задан пароль автокопий (⚙️ Настройки → 💾 Резервные копии)')
+    with links_lock:
+        lk = links.get(nid)
+    if not lk:
+        raise RuntimeError('шлюз не на связи')
+    rid = uuid.uuid4().hex[:10]
+    ev = threading.Event()
+    node_bk_wait[rid] = [ev, None]
+    try:
+        lk.send({'t': 'bkreq', 'id': rid, 'pw': pw})
+        ev.wait(timeout)
+        res = node_bk_wait[rid][1]
+    finally:
+        node_bk_wait.pop(rid, None)
+    if not res:
+        raise RuntimeError('шлюз не прислал копию (если у него версия старше 2.10 — обновите его)')
+    if res.get('err'):
+        raise RuntimeError('шлюз не смог сделать копию: ' + res['err'])
+    data = base64.b64decode(res['b64'])
+    d = node_bk_dir(nid)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(d), 0o700)
+    name = os.path.basename(res.get('name') or f'node-{nid}-{int(time.time())}.vpngw')
+    path = os.path.join(d, name)
+    fd = os.open(path + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    os.replace(path + '.tmp', path)
+    for old, _ in node_bk_list(nid)[NODE_BK_KEEP:]:
+        try:
+            os.remove(old)
+        except Exception:
+            pass
+    man = res.get('man') or {}
+    man['size'] = len(data)
+    with lock:
+        n = gw_nodes().get(nid)
+        if n is not None:
+            n['bk'] = {'ts': time.time(), 'name': name, 'size': len(data), 'peers': man.get('peers'),
+                       'domain': man.get('ep_domain', ''), 'ip': man.get('ep_ip', '')}
+            save_state()
+    return path, man
+
+
+def link_bk_reply(msg):
+    """Ведомый: главный просит копию."""
+    try:
+        path, man = bk_make(msg['pw'], why='для главного бота')
+        data = open(path, 'rb').read()
+        link_write({'t': 'bkdata', 'id': msg.get('id'), 'name': os.path.basename(path),
+                    'b64': base64.b64encode(data).decode(), 'man': man})
+    except Exception as e:
+        try:
+            link_write({'t': 'bkdata', 'id': msg.get('id'), 'err': str(e)[:300]})
+        except Exception:
+            pass
+
+
+def node_bk_tick():
+    """Главный, раз в сутки около 4 утра: копии всех ведомых на связи. В дни своих автокопий — ещё и в места
+    для копий (Telegram, почта, SFTP, Яндекс.Диск)."""
+    if LINK_MODE or not gw_nodes() or not bk_auto_pw():
+        return
+    now = time.time()
+    if time.localtime(now).tm_hour < NODE_BK_HOUR:
+        return
+    b = bk_cfg()
+    for nid, n in list(gw_nodes().items()):
+        last = (n.get('bk') or {}).get('ts', 0)
+        if now - last < 20 * 3600 or not gw_online(nid):
+            continue
+        try:
+            path, man = node_bk_pull(nid)
+        except Exception as e:
+            log(f'копия шлюза {n.get("name")}:', e)
+            with lock:
+                n.setdefault('bk', {})['err'] = str(e)[:200]
+                n['bk']['ts'] = now - 18 * 3600          # повторим через пару часов
+                save_state()
+            continue
+        if b['auto'] and now - n.get('bk_ship', 0) >= int(b['every']) * 86400 - 3600:
+            res = []
+            for dest in b['dest']:
+                try:
+                    bk_send(dest, path, dict(man, gw_name=n.get('name')))
+                    res.append(dest)
+                except Exception as e:
+                    log(f'копия шлюза {n.get("name")} → {dest}:', e)
+            with lock:
+                n['bk_ship'] = now
+                save_state()
+
+
+def bk_remind_tick():
+    """Раз в неделю: напомнить, если копии лежат только на самом сервере."""
+    if LINK_MODE:
+        return
+    b = bk_cfg()
+    if time.time() - b.get('remind_ts', 0) < 7 * 86400:
+        return
+    with lock:
+        b['remind_ts'] = time.time()
+        save_state()
+    why = ''
+    if not bk_auto_pw() or not b['auto']:
+        why = 'автокопии выключены'
+    elif not b['dest']:
+        why = 'автокопии лежат только на самом сервере'
+    if why:
+        notify('backup', f'💾 <b>Резервные копии: {why}</b>\n\nЕсли сервер заблокируют или он сломается, копию '
+                         'придётся вытаскивать с него вручную — или её не будет вовсе. Включите автокопии с отправкой '
+                         'наружу (Telegram, почта, Яндекс.Диск): ⚙️ Настройки → 💾 Резервные копии.'
+                         + ('\n\nКопии подключённых шлюзов главный бот забирает к себе каждую ночь, '
+                            'но только когда задан пароль автокопий.' if gw_nodes() else ''))
+
+
+def node_bk_loop():
+    time.sleep(120)
+    while True:
+        try:
+            node_bk_tick()
+            bk_remind_tick()
+        except Exception:
+            log('node_bk_loop:', traceback.format_exc())
+        time.sleep(600)
+
+
+def node_bk_line(nid):
+    n = gw_nodes().get(nid) or {}
+    b = n.get('bk') or {}
+    lst = node_bk_list(nid)
+    if lst:
+        return (f'💾 Копия у главного: {time.strftime("%d.%m %H:%M", time.localtime(lst[0][1]))}'
+                + (f' (последняя попытка: {h(b["err"][:80])})' if b.get('err') else ''))
+    if not bk_auto_pw():
+        return '💾 Копий у главного нет: задайте пароль автокопий (⚙️ Настройки → 💾 Резервные копии)'
+    return '💾 Копий у главного пока нет' + (f': {h(b["err"][:100])}' if b.get('err') else ' — первая будет ночью')
+
+
+# --- переезд ---
+def mv_screen_start(uid, nid):
+    n = gw_nodes()[nid]
+    if not bk_auto_pw():
+        return scr_gw_node(uid, nid, '⚠️ Для переезда нужен пароль автокопий главного бота: им шифруется копия. '
+                                     'Задайте его: ⚙️ Настройки → 💾 Резервные копии.')
+    lst = node_bk_list(nid)
+    fresh = 'свежую копию шлюз сделает прямо сейчас' if gw_online(nid) else (
+        f'шлюз не на связи — возьму копию от {time.strftime("%d.%m %H:%M", time.localtime(lst[0][1]))}'
+        if lst else None)
+    if not fresh:
+        return scr_gw_node(uid, nid, '⚠️ Шлюз не на связи, а его копии у главного нет — переносить нечего. Возьмите '
+                                     'копию с самого сервера (sudo vpngw backup now) и восстановите её установщиком.')
+    awaiting[uid] = ('gw_mv_host', {'nid': nid})
+    return (f'🚚 <b>Переезд шлюза «{h(n["name"])}» на новый сервер</b>\n\n'
+            f'Что будет: {fresh}; я зайду на новый сервер, поставлю туда шлюз из копии без вопросов (клиенты, ключи, '
+            'порты, бот — всё как было), подключу его к главному и проверю, что всё поднялось. Старый сервер не трогаю: '
+            'его клиенты продолжат работать, пока не переедут.\n\n'
+            'Новый сервер: чистая Ubuntu 22.04/24.04 (или Debian 12), доступ root.\n\n'
+            '<b>Шаг 1 из 2.</b> Отправьте адрес нового сервера: <code>IP</code>, <code>root@IP</code> или '
+            '<code>IP:порт</code>.\n\nОтмена: /cancel', [[btn('✖️ Отмена', f'gw:n:{nid}')]])
+
+
+def mv_input(uid, chat, m, kind, ctx, text):
+    nid = ctx['nid']
+    if nid not in gw_nodes():
+        awaiting.pop(uid, None)
+        return
+    if kind == 'gw_mv_host':
+        mm = VS_HOST_RE.match(text.strip())
+        if not mm or (mm.group(3) and not 0 < int(mm.group(3)) < 65536):
+            send(chat, 'Нужен адрес вида <code>203.0.113.5</code> или <code>root@203.0.113.5:22</code>. Ещё раз или /cancel.')
+            return
+        ctx.update(host=mm.group(2), port=int(mm.group(3) or 22), user=mm.group(1) or 'root')
+        awaiting[uid] = ('gw_mv_auth', ctx)
+        send(chat, f'🚚 <b>Шаг 2 из 2.</b> Отправьте <b>пароль</b> пользователя <code>{h(ctx["user"])}</code> на '
+                   f'<code>{h(ctx["host"])}</code> или <b>приватный SSH-ключ</b> (текстом или файлом).\n\n'
+                   'Сообщение я сразу удалю. Пароль нужен один раз и нигде не сохраняется.\n\nОтмена: /cancel',
+             [[btn('✖️ Отмена', f'gw:n:{nid}')]])
+        return
+    # пароль или ключ
+    raw = m.get('text') or ''
+    tg('deleteMessage', chat_id=chat, message_id=m['message_id'])
+    if m.get('document'):
+        blob = tg_download(m['document']['file_id'])
+        raw = blob.decode('utf-8', 'ignore') if blob else ''
+    if not raw.strip():
+        send(chat, 'Пустое сообщение. Отправьте пароль или ключ, или /cancel.')
+        return
+    auth = {}
+    if '-----BEGIN' in raw and 'PRIVATE KEY-----' in raw:
+        if 'ENCRYPTED' in raw:
+            send(chat, '🔐 Ключ с паролем (passphrase) не подойдёт. Отправьте пароль сервера или ключ без passphrase.')
+            return
+        ssh_ensure_key()
+        path = os.path.join(SSH_DIR, f'mv-{uuid.uuid4().hex}')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(raw.strip() + '\n')
+        auth['key'] = path
+    else:
+        auth['pw'] = raw.rstrip('\r\n')
+    awaiting.pop(uid, None)
+    ctx['auth'] = auth
+    mv_rt[nid] = {'ctx': ctx, 'step': 'жду подтверждения', 'log': [], 'done': False, 'uid': uid}
+    n = gw_nodes()[nid]
+    send(chat, f'🚚 <b>Перенести «{h(n["name"])}» на {h(ctx["host"])}?</b>\n\nСтарый адрес: {h(n["host"])}. '
+               'Займёт 5–15 минут. Клиентам пока ничего делать не нужно.',
+         [[btn('✅ Перенести', f'gw:mvgo:{nid}'), btn('✖️ Отмена', f'gw:mvno:{nid}')]])
+
+
+def mv_forget(nid):
+    r = mv_rt.get(nid) or {}
+    key = ((r.get('ctx') or {}).get('auth') or {}).get('key')
+    if key:
+        try:
+            os.remove(key)
+        except Exception:
+            pass
+    if r.get('ctx'):
+        r['ctx']['auth'] = None
+
+
+def mv_job(uid, chat, mid, nid):
+    """Переезд ведомого шлюза. Ход — в одном сообщении."""
+    r = mv_rt[nid]
+    ctx = r['ctx']
+    n = gw_nodes()[nid]
+    old_host = n['host']
+    vs = {'host': ctx['host'], 'port': ctx['port'], 'user': ctx['user']}
+    known = os.path.join(SSH_DIR, f'known_mv_{nid}')
+    try:
+        os.remove(known)
+    except Exception:
+        pass
+
+    def step(t, done=False):
+        r['step'] = t
+        r['log'].append(('✅ ' if done else '⏳ ') + t)
+        body = '\n'.join(x for x in r['log'][-14:])
+        edit(chat, mid, f'🚚 <b>Переезд «{h(n["name"])}» → {h(ctx["host"])}</b>\n\n{h(body)}')
+
+    def sh(cmd, timeout=120, inp=None, on_line=None):
+        sudo = '' if ctx['user'] == 'root' else 'sudo -n '
+        return ssh_exec(vs, sudo + 'bash -c ' + shlex.quote(cmd), auth=ctx['auth'], inp=inp, timeout=timeout,
+                        on_line=on_line, known=known, strict='accept-new')
+    res_lines = []
+    try:
+        # 1. копия
+        if gw_online(nid):
+            step('Шлюз делает свежую копию…')
+            path, man = node_bk_pull(nid)
+        else:
+            lst = node_bk_list(nid)
+            if not lst:
+                raise RuntimeError('нет копии шлюза')
+            path = lst[0][0]
+            man = {}
+            step(f'Беру копию от {time.strftime("%d.%m %H:%M", time.localtime(lst[0][1]))} (шлюз не на связи)')
+        step('Копия есть', True)
+        # 2. новый сервер
+        step('Захожу на новый сервер…')
+        rc, out, err = sh('id -u; . /etc/os-release; echo "$ID $VERSION_ID"; uname -m', 40)
+        if rc != 0:
+            raise RuntimeError('не удалось войти: ' + ssh_err(err))
+        lines_ = out.split()
+        if lines_[:1] != ['0']:
+            raise RuntimeError('нужен root (или пользователь с sudo без пароля)')
+        step(f'Сервер: {" ".join(lines_[1:3])}, {lines_[-1] if lines_ else "?"}', True)
+        rc, out, _ = sh('test -f /etc/vpngw/installed && echo yes || true; '
+                        'wg show wg0 2>/dev/null | grep -c "^peer" || true', 30)
+        if out.startswith('yes'):
+            peers_there = (out.split() + ['0'])[1]
+            if peers_there.isdigit() and int(peers_there) > 0:
+                raise RuntimeError(f'на новом сервере уже работает шлюз с {peers_there} клиентами — переезд его бы '
+                                   'затёр. Возьмите чистый сервер или удалите шлюз с этого.')
+        # 3. установщик и копия
+        step('Загружаю установщик и копию…')
+        inst = open(INSTALLER, 'rb').read() if os.path.exists(INSTALLER) else None
+        if inst is None:
+            raise RuntimeError('на главном нет установщика (обновите главный шлюз)')
+        rc, _, err = sh('base64 -d > /root/vpngw-install.sh && chmod 700 /root/vpngw-install.sh',
+                        120, inp=base64.b64encode(inst).decode())
+        if rc != 0:
+            raise RuntimeError('не удалось загрузить установщик: ' + err[-200:])
+        rc, _, err = sh('base64 -d > /root/vpngw-migrate.vpngw && chmod 600 /root/vpngw-migrate.vpngw',
+                        120, inp=base64.b64encode(open(path, 'rb').read()).decode())
+        if rc != 0:
+            raise RuntimeError('не удалось загрузить копию: ' + err[-200:])
+        step('Установщик и копия на сервере', True)
+        # 4. установка без вопросов
+        step('Ставлю шлюз из копии (5–15 минут)…')
+        tz = ''                                       # часовой пояс как у главного (если известен по имени)
+        try:
+            tz = os.path.realpath('/etc/localtime').split('zoneinfo/', 1)[1]
+        except Exception:
+            pass
+        last = {'t': 0}
+
+        def on_line(line):
+            line = plain(line).strip()
+            if line.startswith('== ') and time.time() - last['t'] > 3:
+                last['t'] = time.time()
+                r['step'] = line[3:][:80]
+                edit(chat, mid, f'🚚 <b>Переезд «{h(n["name"])}» → {h(ctx["host"])}</b>\n\n'
+                                + h('\n'.join(r['log'][-13:])) + f'\n⏳ {h(line[3:][:80])}')
+        rc, out, err = sh('read -r AUTO_PW; export AUTO_PW; VPNGW_AUTO=1 AUTO_TZ=' + shlex.quote(tz) +
+                          ' bash /root/vpngw-install.sh --restore-auto /root/vpngw-migrate.vpngw 2>&1; rc=$?; '
+                          'rm -f /root/vpngw-migrate.vpngw; exit $rc', 1800, inp=bk_auto_pw() + '\n', on_line=on_line)
+        if rc != 0:
+            tail = [x for x in out.strip().split('\n') if x.strip()][-4:]
+            raise RuntimeError('установка не удалась: ' + ' / '.join(tail)[-400:]
+                               + '. Журнал на новом сервере: /var/log/vpngw-install.log')
+        step('Шлюз установлен', True)
+        # 5. связь с главным на новом адресе
+        step('Переключаю связь на новый адрес…')
+        with lock:
+            n.update(host=ctx['host'], port=ctx['port'], err='', moved_from=old_host, moved_ts=time.time())
+            save_state()
+        with links_lock:
+            lk = links.get(nid)
+        if lk:
+            lk.close()
+        try:
+            os.remove(f'{LINK_DIR}/known_{nid}')
+        except Exception:
+            pass
+        gw_ensure_connectors()
+        for _ in range(36):
+            if gw_online(nid):
+                break
+            time.sleep(5)
+        if gw_online(nid):
+            step('Новый сервер на связи с главным', True)
+        else:
+            res_lines.append('⚠️ Новый сервер пока не на связи с главным — откройте шлюз в «Управление шлюзами», там '
+                             'будет причина (чаще всего SSH закрыт фаерволом хостера).')
+        # 6. проверки
+        step('Проверяю…')
+        rc, out, _ = sh('systemctl is-active mihomo wg-quick@wg0 vpnbot | tr "\\n" " "; echo; '
+                        'wg show wg0 listen-port; '
+                        'for p in 465 587; do timeout 5 bash -c "</dev/tcp/smtp.yandex.ru/$p" 2>/dev/null && echo "smtp$p ok" || echo "smtp$p closed"; done; '
+                        'curl -s -m 10 -x http://127.0.0.1:7890 -o /dev/null -w "vpn %{http_code}\\n" https://www.gstatic.com/generate_204; '
+                        'ufw status 2>/dev/null | head -1', 90)
+        o = out.split('\n')
+        svc_ok = o[0].split().count('active') == 3 if o else False
+        res_lines.append(('✅' if svc_ok else '🔴') + ' Службы: ' + (o[0].strip() if o else '?'))
+        port = o[1].strip() if len(o) > 1 else '?'
+        res_lines.append(f'• WireGuard слушает порт {port}/udp — если у хостера есть свой фаервол, откройте его там')
+        if 'vpn 204' in out:
+            res_lines.append('✅ VPN выходит в интернет')
+        else:
+            res_lines.append('🔴 VPN пока не выходит в интернет — проверьте серверы в боте шлюза')
+        if 'smtp465 closed' in out and 'smtp587 closed' in out:
+            res_lines.append('• Хостер закрыл почтовые порты — письма пойдут через VPN (это нормально)')
+        step('Проверки сделаны', True)
+    except Exception as e:
+        log('переезд:', traceback.format_exc())
+        mv_forget(nid)
+        r['done'] = True
+        edit(chat, mid, f'🚚 <b>Переезд «{h(n["name"])}» не удался</b>\n\n' + h('\n'.join(r['log'][-12:]))
+             + f'\n\n🔴 {h(str(e))[:600]}\n\nСтарый сервер не трогал — всё работает как раньше.',
+             [[btn('⬅️ Шлюз', f'gw:n:{nid}')]])
+        add_event(f'Переезд шлюза {n["name"]} не удался: {e}')
+        return
+    mv_forget(nid)
+    r['done'] = True
+    dom = (n.get('bk') or {}).get('domain') or ''
+    ipcl = (n.get('bk') or {}).get('ip') or ''
+    lines = [f'🚚 <b>Шлюз «{h(n["name"])}» переехал на {h(ctx["host"])}</b>', ''] + res_lines + ['', '<b>Что осталось сделать:</b>']
+    if dom:
+        lines.append(f'1. Поменяйте A-запись <code>{h(dom)}</code> на <code>{h(ctx["host"])}</code> (TTL лучше 300).')
+    else:
+        lines.append('1. У клиентов в конфигах IP, а не домен: разошлите им новые конфиги (бот шлюза → 👥 Клиенты → '
+                     '🌐 Адрес для подключения → поменяйте адрес → 📧 Разослать конфиги).')
+    lines.append('2. Клиентам — выключить и включить VPN, чтобы подключиться к новому адресу.')
+    lines.append('3. В боте шлюза: 🌐 Адрес для подключения покажет, у кого в конфиге старый IP, — им новые конфиги.')
+    lines.append(f'4. Старый сервер ({h(old_host)}) выключите через день-два, когда все переедут. Его бот уже не на '
+                 'связи с главным.')
+    if ipcl and not dom:
+        lines.append(f'\nВ копии адрес для клиентов — IP {h(ipcl)}.')
+    edit(chat, mid, '\n'.join(lines), [[btn('⬅️ Шлюз', f'gw:n:{nid}')]])
+    add_event(f'{admin_name(uid)}: шлюз {n["name"]} переехал {old_host} → {ctx["host"]}')
+
+
+SCREENS = {'blk': scr_block, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
            'manage': scr_manage, 'notif': scr_notif, 'admins': scr_admins, 'log': scr_log,
            'set': scr_settings, 'em': scr_email, 'subs': scr_subs, 'srv': scr_srv,
            'srvthr': scr_srv_thr, 'vs': scr_vs, 'os': scr_os, 'bk': scr_bk, 'cl': scr_clean, 'wg': scr_wg, 'wgep': scr_wg_ep, 'wgstat': scr_wg_stat, 'swr': scr_sw_route, 'swl': scr_sw_list, 'diag': scr_diag, 'swe': scr_sw_exc, 'svs': scr_svc, 'sw': scr_sw, 'sws': scr_sw_srv, 'swp': scr_sw_prio,
            'swi': lambda uid: scr_sw_choice(uid, 'i'), 'swt': lambda uid: scr_sw_choice(uid, 't')}
 # клиентами WireGuard управляют все админы; общие настройки шлюза — только владелец
-OWNER_ONLY = ('prt', 'wgmm', 'svm:t', 'svm:storm', 'zt:', 'diag:set:', 'diag:auto', 'vs', 'os', 'bk', 'svc:', 'svcs:', 'admins', 'em', 'adm:', 'wgep',
+OWNER_ONLY = ('blk:w', 'blk:e', 'prt', 'wgmm', 'svm:t', 'svm:storm', 'zt:', 'diag:set:', 'diag:auto', 'vs', 'os', 'bk', 'svc:', 'svcs:', 'admins', 'em', 'adm:', 'wgep',
               'upd:', 'subs', 'sub:', 'srvthr', 'srvt:', 'srvclean')
 
 # ---------------- живые экраны: открытый экран (кроме главного меню) обновляется раз в 3 секунды ----------------
@@ -10746,6 +11858,19 @@ def handle_wg(uid, data, chat, mid):
         return via_choice('📧 <b>Разослать конфиги всем</b>', cmd, back)
     if cmd == 'wgepmg':
         return wg_mass(uid, chat, mid, arg or None)
+    if cmd == 'wgepmo':
+        old, by_ip, _ = ep_stale()
+        fix = {x for x in old + by_ip if mass_target(wg_state()['peers'][x])}
+        if not fix:
+            return scr_wg_ep(uid, 'Рассылать некому.')
+        if arg != 'go':
+            e = wg_eps()
+            proto_rt[('mass_back', uid)] = 'wgep'
+            return (f'📧 <b>Разослать новые конфиги {len(fix)} клиентам?</b>\n\nВ них будет адрес '
+                    f'<code>{h(e.get("domain") or e.get("ip") or "?")}</code>. Ключи не меняются.',
+                    [[btn('✅ Разослать', 'wgepmo:go'), btn('✖️ Отмена', 'wgep')]])
+        proto_rt[('mass_back', uid)] = 'wgep'
+        return wg_mass(uid, chat, mid, 'd' if wg_eps().get('domain') else None, only=fix)
     if cmd == 'wgadd':
         if arg not in KIND_RU:
             arg = 'phone'
@@ -11117,10 +12242,18 @@ def handle_callback(cq):
             text, kb = scr_upd(uid) if data == 'upd' else handle_upd(uid, data, chat, mid)
         elif data.startswith('os:'):
             text, kb = handle_os(uid, data, chat, mid)
+        elif data.startswith('blk:'):
+            text, kb = handle_blk(uid, data, chat, mid)
         elif data.startswith('svm:'):
             text, kb = handle_svm(uid, data, chat, mid)
         elif data.startswith('prt:'):
             text, kb = handle_prt(uid, data, chat, mid)
+        elif data == 'wgfind':
+            awaiting[uid] = ('wg_find', None)
+            text, kb = ('🔎 <b>Поиск клиента</b>\n\nОтправьте часть имени, адрес в туннеле (например, <code>10.10.10.15</code>) '
+                        'или почту.\n\nОтмена: /cancel', [[btn('✖️ Отмена', 'wg')]])
+        elif data.startswith('wgidle'):
+            text, kb = handle_wg_idle(uid, data, chat, mid)
         elif data.startswith('wg'):
             res = handle_wg(uid, data, chat, mid)
             if res is None:
@@ -11515,6 +12648,14 @@ def handle_admin_message(m, uid, chat, text):
     elif kind == 'mt' and not cmd:
         handle_mt_input(uid, chat, wdata, text, m)
         return
+    elif kind == 'wg_find' and not cmd:
+        awaiting.pop(uid, None)
+        res = peer_find(text)
+        if len(res) == 1:
+            send(chat, *scr_wg_peer(uid, res[0][0]))
+        else:
+            send(chat, *scr_wg_found(uid, text.strip(), res))
+        return
     elif kind == 'wg_mail' and not cmd:
         handle_wg_mail_input(uid, chat, wdata, text)
         return
@@ -11535,6 +12676,9 @@ def handle_admin_message(m, uid, chat, text):
         return
     elif kind in ('add_email', 'smtp_host', 'smtp_user', 'smtp_pass', 'mail_name') and not cmd and is_owner(uid):
         handle_email_input(uid, chat, m, kind, wdata, text)
+        return
+    elif kind in ('gw_mv_host', 'gw_mv_auth') and not cmd and is_owner(uid):
+        mv_input(uid, chat, m, kind, wdata, text)
         return
     elif kind and kind.startswith('gw_') and not cmd and is_owner(uid):
         if kind == 'gw_code':
@@ -13301,7 +14445,12 @@ def peers_tick(live):
                 for i in (0, 1):
                     d[i] += raw[i] - last[i] if raw[i] >= last[i] else raw[i]
                 p[key] = raw
-            ep_note(p, {k: x for k, x in (('wg', live.get(pub)), ('awg', alive.get(pub))) if x})
+            by_ = {k: x for k, x in (('wg', live.get(pub)), ('awg', alive.get(pub))) if x}
+            ep_note(p, by_)
+            try:
+                share_note(pub, p, by_)
+            except Exception:
+                log('share_note:', traceback.format_exc())
             if d[0] or d[1]:
                 st = p.setdefault('stats', {})
                 t = st.setdefault(today, [0, 0])
@@ -13883,6 +15032,11 @@ def gw_session(lk, hello):
                     n['ver'] = msg.get('ver')
             elif t in ('call', 'file', 'dl'):
                 threading.Thread(target=link_exec, args=(lk, msg), daemon=True).start()
+            elif t == 'bkdata':
+                slot = node_bk_wait.get(msg.get('id'))
+                if slot:
+                    slot[1] = msg
+                    slot[0].set()
     except Exception as e:
         log('связь шлюзов:', e)
     finally:
@@ -14206,8 +15360,13 @@ def scr_gw_node(uid, nid, note=''):
     lines.append('Админы: ' + (h(', '.join(admins)) if admins else 'только владелец'))
     if note:
         lines += ['', note]
+    lines.append(node_bk_line(nid))
+    mr = mv_rt.get(nid)
+    if mr and not mr.get('done') and mr.get('ctx', {}).get('auth') is None and mr.get('step') != 'жду подтверждения':
+        lines.append(f'🚚 Идёт переезд: {h(mr.get("step", ""))}')
     kb = [[btn('✏️ Переименовать', f'gw:ren:{nid}'), btn('🌐 Адрес', f'gw:addr:{nid}')],
-          [btn('🔑 Код подключения', f'gw:code:{nid}')]]
+          [btn('🔑 Код подключения', f'gw:code:{nid}'), btn('🚚 Переезд', f'gw:mv:{nid}')],
+          [btn('💾 Копию сейчас', f'gw:bk:{nid}')]]
     if nid in gw_outdated() and lk:
         kb.insert(0, [btn(f'⬆️ Обновить до {gw_latest()}', f'gw:upd:{nid}')])
     if 'IDENTIFICATION HAS CHANGED' in (n.get('err') or '') or 'Host key verification' in (n.get('err') or ''):
@@ -14365,6 +15524,28 @@ def handle_gw(uid, data, chat, mid):
     if act == 'code':
         gw_send_code(chat, nid)
         return scr_gw_node(uid, nid, '🔑 Код отправлен отдельным сообщением.')
+    if act == 'mv':
+        return mv_screen_start(uid, nid)
+    if act == 'mvno':
+        mv_forget(nid)
+        mv_rt.pop(nid, None)
+        return scr_gw_node(uid, nid, 'Переезд отменён.')
+    if act == 'mvgo':
+        r = mv_rt.get(nid)
+        if not r or not (r.get('ctx') or {}).get('auth') or r.get('running'):
+            return scr_gw_node(uid, nid, '⚠️ Переезд устарел — начните заново.')
+        r['running'] = True
+        r['step'] = 'начинаю'
+        edit(chat, mid, '🚚 Начинаю переезд…')
+        threading.Thread(target=mv_job, args=(uid, chat, mid, nid), daemon=True).start()
+        return None
+    if act == 'bk':
+        edit(chat, mid, f'💾 Прошу шлюз «{h(n["name"])}» сделать копию…')
+        try:
+            path, man = node_bk_pull(nid)
+        except Exception as e:
+            return scr_gw_node(uid, nid, f'🔴 {h(str(e))[:300]}')
+        return scr_gw_node(uid, nid, f'✅ Копия сохранена у главного: {h(os.path.basename(path))} ({fmt_bytes(man.get("size", 0))})')
     if act == 'hk':
         try:
             os.remove(f'{LINK_DIR}/known_{nid}')
@@ -14654,6 +15835,8 @@ def link_conn(conn):
                 threading.Thread(target=dispatch, args=(msg['u'],), daemon=True).start()
             elif t == 'live_stop':
                 live_stop(msg.get('chat'))
+            elif t == 'bkreq':
+                threading.Thread(target=link_bk_reply, args=(msg,), daemon=True).start()
             elif t == 'unlink':
                 link_off('главный бот отключил этот шлюз')
                 return
@@ -16391,6 +17574,8 @@ def main():
     threading.Thread(target=hist_loop, daemon=True).start()
     threading.Thread(target=vless_loop, daemon=True).start()
     threading.Thread(target=svcmon_loop, daemon=True).start()
+    threading.Thread(target=block_loop, daemon=True).start()
+    threading.Thread(target=node_bk_loop, daemon=True).start()
     wd_setup()
     threading.Thread(target=fmt_autoapply, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
