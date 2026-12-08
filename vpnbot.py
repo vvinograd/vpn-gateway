@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.10'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.10.3'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
+import collections
 import hashlib
 import html
 import ipaddress
@@ -286,6 +287,10 @@ def load_state():
         a.setdefault('notify', default_notify())
         for k, _ in NOTIFY_KINDS:
             a['notify'].setdefault(k, True)
+    for p in ((state.get('wg') or {}).get('peers') or {}).values():   # 2.10: признак «по числу операторов» ошибался
+        p.pop('ops24', None)
+        if str((p.get('shared') or {}).get('why', '')).startswith('за сутки подключался'):
+            p.pop('shared', None)
     save_state()
 
 
@@ -2143,6 +2148,9 @@ def scr_diag(uid, note=''):
     n = len([t for t in tunq['restarts'] if time.time() - t < 86400])
     lines.append(f'Зависаний mihomo за сутки: {n}' + (f', последнее {fmt_ago(tunq["last_restart"])}' if n else ''))
     lines.append(f'Автопереход на gvisor при частых зависаниях: {"✅" if v.get("tun_auto", True) else "⛔"}')
+    f2b = f2b_line()
+    if f2b:
+        lines.append(f2b)
     g = state.get('upd_guard')
     if g and g.get('to') == BOT_VERSION:
         lines.append(f'🛡 Страховка обновления {h(g.get("from") or "?")} → {h(BOT_VERSION)}: ещё '
@@ -3450,7 +3458,9 @@ def awg_setup_job(port, report):
                   '-o Dpkg::Options::=--force-confold -y -qq"; $A -f install; '
                   '$A update; $A install software-properties-common python3-launchpadlib gnupg2 '
                   '"linux-headers-$(uname -r)" || $A install software-properties-common gnupg2 linux-headers-generic; '
-                  'add-apt-repository -y ppa:amnezia/ppa; $A update; $A install amneziawg; modprobe amneziawg')
+                  'add-apt-repository -y ppa:amnezia/ppa; $A update; $A install amneziawg; '
+                  # модуль собирается DKMS под текущее ядро; если пакет уже стоял (новый сервер, новое ядро) — досборка
+                  'dkms autoinstall -k "$(uname -r)" || true; modprobe amneziawg')
         r = run(['bash', '-c', script], 1800)
         if r.returncode != 0 or not awg_installed():
             tail = list(dict.fromkeys(x.strip() for x in (r.stdout + r.stderr).strip().split('\n') if x.strip()))[-4:]
@@ -3495,10 +3505,68 @@ def awg_status():
     if not a.get('on'):
         return '⚪', 'выключен'
     if run(['ip', 'link', 'show', AWG_IF], 5).returncode != 0:
-        why = 'модуль ядра не загружен — после обновления ядра его надо пересобрать' \
-            if not awg_installed() else 'интерфейс awg0 не поднят'
-        return '🔴', why
+        if proto_rt.get('job'):
+            return '⏳', proto_rt['job']
+        if not shutil.which('awg'):
+            why = 'не установлен на этом сервере (так бывает после переезда)'
+        elif not awg_installed():
+            why = 'модуль ядра не собран под текущее ядро'
+        else:
+            why = 'интерфейс awg0 не поднят'
+        left = AWG_HEAL_EVERY - (time.time() - awg_heal_rt['ts'])
+        when = (f'следующая попытка починить — через {fmt_dur(left)}' if awg_heal_rt['ts'] and left > 0
+                else 'бот чинит сам в течение получаса')
+        return '🔴', f'{why} — {when}, или нажмите «🔧 Починить AmneziaWG»'
     return '🟢', f'работает, порт {a["port"]}/udp, подсеть {awg_net()}.0/24'
+
+
+AWG_HEAL_EVERY = 6 * 3600          # самопочинка AmneziaWG — не чаще раза в 6 часов (установка долгая)
+awg_heal_rt = {'ts': 0}
+
+
+def awg_heal(force=False):
+    """AmneziaWG включён, а awg0 не поднят: после переезда пакета нет, после смены ядра нет модуля, или служба
+    упала. Ставим/дособираем и поднимаем с прежними ключами и параметрами — клиентам ничего менять не нужно.
+    → текст результата или '' (чинить нечего / рано)."""
+    a = awg_cfg()
+    if not a.get('on') or proto_rt.get('job') or run(['ip', 'link', 'show', AWG_IF], 5).returncode == 0:
+        return ''
+    if not force and time.time() - awg_heal_rt['ts'] < AWG_HEAL_EVERY:
+        return ''
+    awg_heal_rt['ts'] = time.time()
+    was = 'не установлен' if not shutil.which('awg') else 'нет модуля ядра' if not awg_installed() else 'awg0 не поднят'
+
+    def report(text):
+        proto_rt['job'] = plain(text).lstrip('⏳ ')
+    proto_rt['job'] = 'Чиню AmneziaWG…'
+    try:
+        awg_setup_job(a.get('port') or awg_port_default(), report)
+        ok = run(['ip', 'link', 'show', AWG_IF], 5).returncode == 0
+    except Exception as e:
+        log('awg heal: не удалось —', e)
+        ok, err = False, str(e)
+    finally:
+        proto_rt['job'] = None
+    n = sum(1 for p in wg_state()['peers'].values() if p.get('awg'))
+    if ok:
+        add_event(f'AmneziaWG починен сам ({was})')
+        msg = (f'🛡 <b>AmneziaWG снова работает</b> ({h(was)} — исправлено). Ключи и параметры прежние'
+               + (f': клиентам ({n}) ничего делать не нужно.' if n else '.'))
+    else:
+        msg = (f'🔴 <b>AmneziaWG не удалось починить</b> ({h(was)}): {h(locals().get("err") or "интерфейс не поднялся")[:300]}\n'
+               'WireGuard и VLESS работают. Следующая попытка — через 6 часов, или 🧩 Протоколы → 🔧 Починить.')
+    notify('actions', msg)
+    return msg
+
+
+def awg_heal_loop():
+    time.sleep(120)                  # после запуска (в том числе после переезда) даём всему подняться
+    while True:
+        try:
+            awg_heal()
+        except Exception:
+            log('awg_heal:', traceback.format_exc())
+        time.sleep(1800)
 
 
 # --- VLESS Reality (вход mihomo) ---
@@ -3729,7 +3797,8 @@ def vless_tick():
         for c in conns:
             md = c.get('metadata') or {}
             pub_ = users.get(md.get('inboundUser') or '')
-            if pub_ and md.get('sourceIP'):
+            moved = (int(c.get('upload') or 0), int(c.get('download') or 0)) != last.get(c.get('id'), (0, 0))
+            if pub_ and md.get('sourceIP') and moved:
                 ips.setdefault(pub_, set()).add(md['sourceIP'])
         share_vless(ips, now)
     except Exception:
@@ -6824,7 +6893,7 @@ def vs_check(vid):
             hd = vs_call(vs, 'harden', timeout=300)
             st['HARD'] = hd.get('HARD', 'no')
             st['MPTCP'] = '0' if hd.get('HARD') == 'yes' else st.get('MPTCP')
-            add_event(f'{x["host"]}: выключен MPTCP, включены автообновления безопасности')
+            add_event(f'{x["host"]}: выключен MPTCP, включены автообновления безопасности и защита SSH (fail2ban)')
         except VsError as e:
             log('harden', x['host'], e)
     with lock:
@@ -9284,6 +9353,8 @@ def scr_proto(uid, note=''):
         lines += ['', note]
     kb = []
     if a.get('on'):
+        if ai == '🔴':
+            kb.append([btn('🔧 Починить AmneziaWG', 'prt:awg:fix')])
         kb.append([btn('🔢 Порт AmneziaWG', 'prt:awg:port'), btn('⏹ Выключить AmneziaWG', 'prt:awg:off')])
     elif not proto_rt.get('job'):
         kb.append([btn('▶️ Включить AmneziaWG' + ('' if awg_installed() else ' (установка)'), 'prt:awg:on')])
@@ -9317,6 +9388,12 @@ def handle_prt(uid, data, chat, mid):
     what, act = a[1], a[2]
     who = admin_name(uid)
     if what == 'awg':
+        if act == 'fix':
+            if proto_rt.get('job'):
+                return scr_proto(uid)
+            threading.Thread(target=awg_heal, args=(True,), daemon=True).start()
+            time.sleep(0.3)
+            return scr_proto(uid, '⏳ Чиню AmneziaWG (установка или сборка модуля — до 10 минут). Сообщу результат.')
         if act == 'on':
             if proto_rt.get('job'):
                 return scr_proto(uid)
@@ -10367,9 +10444,14 @@ def handle_blk(uid, data, chat, mid):
 
 # ---------------- клиенты: поиск, неактивные, один ключ у нескольких людей ----------------
 IDLE_DAYS = 30
-SHARE_FLAPS = 12                 # за час столько смен сети туда-обратно — ключом пользуются одновременно
-SHARE_OPS = 4                    # за сутки столько разных операторов — ключ, похоже, ходит по рукам
-share_rt = {}                    # ключ клиента → {'net': текущая /24, 'flaps': [(ts, сеть)], 'vl': [ts]}
+# «Ключ у нескольких» — только по ОДНОВРЕМЕННОМУ использованию. Человек, который ездит дом → улица → работа,
+# меняет сеть несколько раз в день и не возвращается туда-обратно каждую минуту — это не признак.
+SHARE_PINGPONG = 10              # за час столько раз адрес WireGuard прыгнул обратно в сеть, где был минуты назад…
+SHARE_HOURS = 2                  # …и так было в стольких разных часах за сутки
+SHARE_BACK = 600                 # «туда-обратно» — вернулся в сеть, где был не больше 10 минут назад
+SHARE_VL_TICKS = 60              # VLESS: столько замеров (по 10 с), когда трафик шёл сразу из двух сетей…
+SHARE_VL_SPAN = 2700             # …и между первым и последним не меньше 45 минут (за 3 часа)
+share_rt = {}                    # ключ клиента → {'net': сеть, 'seen': {сеть: ts}, 'pp': [(ts, сеть)], 'vl': [(ts, сети)]}
 
 
 def peer_last_seen(p):
@@ -10481,7 +10563,8 @@ def net_of(ip):
 
 
 def share_note(pub, p, by, now=None):
-    """Наблюдение за адресами клиента: WireGuard/AmneziaWG (смены адреса) — из peers_tick."""
+    """WireGuard/AmneziaWG — из peers_tick. На одном ключе адрес клиента = откуда пришёл последний пакет: если
+    ключом пользуются двое одновременно, адрес всё время прыгает между их сетями туда-обратно."""
     now = now or time.time()
     for k in ('wg', 'awg'):
         x = by.get(k)
@@ -10490,30 +10573,29 @@ def share_note(pub, p, by, now=None):
         ip = (x.get('endpoint') or '').rsplit(':', 1)[0]
         if not ip:
             continue
-        r = share_rt.setdefault(pub, {'net': None, 'flaps': [], 'vl': []})
+        r = share_rt.setdefault(pub, {'net': None, 'seen': {}, 'pp': [], 'vl': []})
         net = net_of(ip)
+        if r['net'] and net != r['net'] and now - r['seen'].get(net, 0) < SHARE_BACK:
+            r['pp'].append((now, net))                     # вернулся туда, где был только что
         if r['net'] and net != r['net']:
-            r['flaps'].append((now, net))
+            r['seen'][r['net']] = now
         r['net'] = net
-        r['flaps'] = [f for f in r['flaps'] if now - f[0] < 3600]
-        ops = p.setdefault('ops24', {})
-        op = ip_operator(ip, fetch=False) or net
-        ops[op] = now
-        for o in [o for o, t in ops.items() if now - t > 86400]:
-            del ops[o]
+        r['seen'] = {n: t for n, t in r['seen'].items() if now - t < SHARE_BACK}
+        r['pp'] = [f for f in r['pp'] if now - f[0] < 86400]
         break
     share_check(pub, p, now)
 
 
 def share_vless(active_ips, now=None):
-    """VLESS: одновременные соединения одного клиента из разных сетей — из vless_tick."""
+    """VLESS — из vless_tick: из скольких сетей у клиента сейчас идёт трафик (простаивающие соединения не в счёт:
+    после смены Wi-Fi на мобильный старое соединение может висеть часами)."""
     now = now or time.time()
     peers = wg_state()['peers']
     for pub, ips in active_ips.items():
         nets = {net_of(ip) for ip in ips}
-        r = share_rt.setdefault(pub, {'net': None, 'flaps': [], 'vl': []})
+        r = share_rt.setdefault(pub, {'net': None, 'seen': {}, 'pp': [], 'vl': []})
         if len(nets) >= 2:
-            r['vl'] = [t for t in r['vl'] if now - t < 1800] + [now]
+            r['vl'] = [t for t in r['vl'] if now - t[0] < 3 * 3600] + [(now, tuple(sorted(nets)))]
         if pub in peers:
             share_check(pub, peers[pub], now)
 
@@ -10521,13 +10603,19 @@ def share_vless(active_ips, now=None):
 def share_check(pub, p, now):
     r = share_rt.get(pub) or {}
     why = ''
-    flaps = r.get('flaps') or []
-    if len(flaps) >= SHARE_FLAPS and len({f[1] for f in flaps}) >= 2:
-        why = f'за час адрес сменился {len(flaps)} раз между разными сетями — одним ключом пользуются одновременно'
-    elif len(r.get('vl') or []) >= 3:
-        why = 'одновременные подключения VLESS из разных сетей'
-    elif len(p.get('ops24') or {}) >= SHARE_OPS:
-        why = f'за сутки подключался через {len(p["ops24"])} разных операторов: ' + ', '.join(sorted(p['ops24']))[:150]
+    pp = r.get('pp') or []
+    hours = collections.Counter(int(t // 3600) for t, _ in pp)
+    busy = [hr for hr, n in hours.items() if n >= SHARE_PINGPONG]
+    vl = r.get('vl') or []
+    if len(busy) >= SHARE_HOURS:
+        nets = sorted({n + ('.x' if '.' in n else '') for _, n in pp})
+        why = (f'адрес WireGuard всё время прыгает туда-обратно между сетями ({", ".join(nets[:4])}) — '
+               f'{max(hours.values())} раз за час, в {len(busy)} разных часах за сутки: так бывает, когда '
+               'одним ключом пользуются одновременно с разных устройств')
+    elif len(vl) >= SHARE_VL_TICKS and vl[-1][0] - vl[0][0] >= SHARE_VL_SPAN:
+        nets = sorted({n + ('.x' if '.' in n else '') for _, ns in vl for n in ns})
+        why = (f'VLESS: трафик одновременно шёл из разных сетей ({", ".join(nets[:4])}) больше '
+               f'{len(vl) * 10 // 60} мин за 3 часа')
     if not why:
         return
     old = p.get('shared') or {}
@@ -10538,9 +10626,9 @@ def share_check(pub, p, now):
             p['shared']['note'] = now
             save_state()
         add_event(f'Ключ «{p["name"]}», похоже, используют несколько человек')
-        notify('billing', f'👥 <b>Ключом «{h(p["name"])}», похоже, пользуются несколько человек</b>\n\n{h(why)}.\n\n'
-                          'Если это не так (например, один человек с телефоном и ноутбуком на одном ключе) — '
-                          'ничего не делайте. Иначе выключите клиента или выдайте каждому свой.')
+        notify('billing', f'👥 <b>Ключом «{h(p["name"])}», похоже, пользуются одновременно</b>\n\n{h(why)}.\n\n'
+                          'Если это один человек с двумя устройствами (телефон и ноутбук) — ничего не делайте. '
+                          'Иначе выдайте каждому свой ключ или выключите клиента.')
     else:
         p['shared']['note'] = old.get('note', 0)
 
@@ -14254,6 +14342,24 @@ def health_snapshot():
     return snap
 
 
+def f2b_line():
+    """Строка о защите SSH от подбора пароля (fail2ban ставит установщик с 2.10.2). '' — SSH-сервера нет."""
+    if not (shutil.which('sshd') or os.path.exists('/usr/sbin/sshd')):
+        return ''
+    if not shutil.which('fail2ban-client'):
+        return '🛡 Защита SSH от подбора пароля (fail2ban): не установлена — появится при обновлении шлюза'
+    try:
+        r = run(['fail2ban-client', 'status', 'sshd'], 10)
+    except Exception:
+        r = None
+    if not r or r.returncode != 0:
+        return '⚠️ Защита SSH (fail2ban) установлена, но не работает: <code>systemctl status fail2ban</code>'
+    now = re.search(r'Currently banned:\s*(\d+)', r.stdout)
+    tot = re.search(r'Total banned:\s*(\d+)', r.stdout)
+    return (f'🛡 Защита SSH (fail2ban): заблокировано сейчас {now.group(1) if now else "?"}, '
+            f'всего {tot.group(1) if tot else "?"} адресов')
+
+
 def guard_worse(base, now):
     """Чем текущее состояние хуже снимка до обновления. Пустая строка — не хуже."""
     base = base or {}
@@ -17576,6 +17682,7 @@ def main():
     threading.Thread(target=svcmon_loop, daemon=True).start()
     threading.Thread(target=block_loop, daemon=True).start()
     threading.Thread(target=node_bk_loop, daemon=True).start()
+    threading.Thread(target=awg_heal_loop, daemon=True).start()
     wd_setup()
     threading.Thread(target=fmt_autoapply, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()

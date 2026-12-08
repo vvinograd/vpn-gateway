@@ -261,6 +261,43 @@ do_postmortem() {
     out "OK"
 }
 
+# fail2ban: 5 неверных паролей SSH за 10 минут — адрес блокируется на час. Свои сети не блокируются никогда.
+# Журнал читается из systemd (работает и когда журнал хранится только в памяти). Не получилось — не беда:
+# пробуем один раз (метка F2B_TRIED), на остальную работу сервера это не влияет.
+F2B_JAIL=/etc/fail2ban/jail.d/vpngw.local
+F2B_TRIED=/etc/vpngw-fail2ban.tried
+ensure_fail2ban() {
+    command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || return 0      # SSH-сервера нет — защищать нечего
+    command -v apt-get >/dev/null 2>&1 || return 0
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        [ -f "$F2B_TRIED" ] && return 0
+        touch "$F2B_TRIED"
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq fail2ban python3-systemd \
+            >>"$LOG" 2>&1 || { echo "fail2ban не установился" >>"$LOG"; return 0; }
+    fi
+    touch "$F2B_TRIED"
+    # читаем журнал systemd: auth.log может не вестись (журнал только в памяти, rsyslog выключен)
+    dpkg -s python3-systemd >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive \
+        apt-get -o DPkg::Lock::Timeout=120 install -y -qq python3-systemd >>"$LOG" 2>&1 || return 0
+    mkdir -p /etc/fail2ban/jail.d
+    local new base='127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16' extra
+    # кроме своих сетей — адрес, с которого сейчас настраивают сервер по SSH (главный бот при переезде,
+    # шлюз для зарубежного сервера), и те, что были раньше: их не заблокирует опечатка в пароле
+    extra=$( { grep -oP '^ignoreip = \K.*' "$F2B_JAIL" 2>/dev/null | tr ' ' '\n'
+               echo "${SSH_CLIENT%% *}"; echo "${F2B_IGNORE:-}" | tr ' ' '\n'; } \
+             | grep -E '^[0-9a-fA-F.:]+(/[0-9]+)?$' | grep -vxF -f <(tr ' ' '\n' <<<"$base") | awk '!s[$0]++' | tail -8 | xargs)
+    new=$(printf '%s\n' '# vpn-gateway: защита SSH от подбора пароля' '[sshd]' 'enabled = true' 'backend = systemd' \
+        'maxretry = 5' 'findtime = 10m' 'bantime = 1h' "ignoreip = $base${extra:+ $extra}")
+    if [ "$(cat "$F2B_JAIL" 2>/dev/null)" != "$new" ]; then
+        printf '%s\n' "$new" >"$F2B_JAIL"
+        systemctl enable fail2ban >>"$LOG" 2>&1
+        systemctl restart fail2ban >>"$LOG" 2>&1 || echo "fail2ban не запустился" >>"$LOG"
+    elif ! systemctl is-active --quiet fail2ban; then
+        systemctl enable --now fail2ban >>"$LOG" 2>&1 || true
+    fi
+    return 0
+}
+
 harden() {
     compat_conf
     [ -f /etc/systemd/system/vpngw-hist.timer ] || hist_setup
@@ -272,6 +309,7 @@ harden() {
     fi
     command -v apt-get >/dev/null || return 0
     export DEBIAN_FRONTEND=noninteractive
+    ensure_fail2ban
     dpkg -s unattended-upgrades >/dev/null 2>&1 \
         || run apt-get -o DPkg::Lock::Timeout=120 install -y -qq unattended-upgrades || return 0
     if ! apt-config dump 2>/dev/null | grep -q 'APT::Periodic::Unattended-Upgrade "1"'; then
@@ -284,6 +322,7 @@ harden() {
 # защита и совместимость на месте: MPTCP выключен, в конфиге есть minClientVer (автообновления — строка UU)
 hard_ok() {
     [ -f /etc/systemd/system/vpngw-hist.timer ] || return 1
+    [ -f "$F2B_TRIED" ] || return 1                     # fail2ban (с 2.10.2) — одна попытка поставить
     { [ ! -e /proc/sys/net/mptcp/enabled ] || [ "$(cat /proc/sys/net/mptcp/enabled)" = 0 ]; } || return 1
     [ ! -f "$CONF" ] || [ ! -f "$INFO" ] || grep -q '"minClientVer"' "$CONF"
 }
