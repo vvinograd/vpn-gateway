@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.11'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.11.1'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
@@ -12035,9 +12035,16 @@ def scr_panel(uid, note=''):
         lines.append('🔑 Пароль: задан' + (' · 🔐 второй фактор (код из приложения): ✅' if c.get('totp')
                                           else ' · второй фактор: выключен (рекомендую включить)'))
     lines.append('Состояние: ' + ('🟢 включена' if panel_ready() else '⚪ выключена'))
+    port = c.get('port', PANEL_PORT_DEFAULT)
+    try:
+        urls = panel_urls() if panel_ready() else [f'https://{a}:{port}' for a in panel_binds() if a != '127.0.0.1']
+    except Exception:
+        urls = []
+    lines.append(('Адреса панели: ' if panel_ready() else 'Будет открываться по адресам: ')
+                 + (', '.join(f'<code>{h(u)}</code>' for u in urls) or 'у шлюза нет внутренних адресов'))
+    lines.append(f'Через SSH-туннель (если нет ни VPN, ни локальной сети): <code>ssh -L {port}:127.0.0.1:{port} '
+                 f'root@адрес-шлюза</code>, затем <code>https://localhost:{port}</code>')
     if panel_ready():
-        urls = panel_urls()
-        lines.append('Адреса: ' + (', '.join(f'<code>{h(u)}</code>' for u in urls) or 'нет внутренних адресов'))
         fp = panel_fp()
         if fp:
             lines.append(f'Отпечаток сертификата (браузер предупредит о «небезопасном» сертификате — это свой, '

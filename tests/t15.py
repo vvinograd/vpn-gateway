@@ -16,8 +16,22 @@ for ip, ok in (('192.168.0.5', True), ('10.90.10.7', True), ('127.0.0.1', True),
                ('8.8.8.8', False), ('77.88.8.8', False), ('0.0.0.0', False), ('::ffff:192.168.1.2', True), ('мусор', False)):
     assert B.panel_ip_ok(ip) == ok, ip
 
+# внутренние адреса: локальная сеть и VPN — да; публичный, TUN mihomo и docker — нет
+real_run = B.run
+B.run = lambda cmd, *a, **k: (R(0, """1: lo    inet 127.0.0.1/8 scope host lo
+2: ens3    inet 192.168.0.90/24 brd 192.168.0.255 scope global ens3
+3: ens4    inet 77.88.8.8/24 scope global ens4
+4: wg0    inet 10.90.10.1/24 scope global wg0
+5: mihomo    inet 198.18.0.1/30 scope global mihomo
+6: docker0    inet 172.17.0.1/16 scope global docker0
+""") if cmd[:3] == ['ip', '-4', '-o'] else real_run(cmd, *a, **k))
+assert B.panel_binds() == ['127.0.0.1', '192.168.0.90', '10.90.10.1'], B.panel_binds()
+t, kb = press('pnl'); assert 'https://192.168.0.90:8444' in t and 'https://10.90.10.1:8444' in t and '77.88' not in t
+B.run = real_run
+
 # --- экран в боте: пароль задаётся и сообщение удаляется ---
 t, kb = press('pnl'); assert 'не задан' in t and 'pnl:pw' in buttons(kb)
+assert 'Будет открываться по адресам' in t and 'ssh -L 8444:127.0.0.1:8444' in t, t
 press('pnl:pw'); n = len(sent)
 t, kb = say('корот'); assert 'Не подходит' in t and 'pw' not in B.panel_cfg()
 assert any(m == 'deleteMessage' for m, _ in sent[n:]), 'сообщение с паролем не удалено'
