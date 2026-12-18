@@ -16,6 +16,13 @@ for f in ('vpnbot.py', 'src/vpngw.py'):
     dup = [k for k, v in collections.Counter(names).items() if v > 1]
     if dup:
         sys.exit(f'{f}: функция объявлена дважды: {", ".join(dup)}')
+    # то же для глобальных переменных: второе «x = …» на верхнем уровне молча затирает первое
+    tree = ast.parse(open(f, encoding='utf-8').read())
+    gv = [t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)]
+    gv += [n.target.id for n in tree.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)]
+    gdup = [k for k, v in collections.Counter(gv).items() if v > 1]
+    if gdup:
+        sys.exit(f'{f}: глобальная переменная задана дважды: {", ".join(gdup)}')
 PYCHECK
 bash -n server/install-vless.sh
 # автотесты бота (≈1 мин); SKIP_TESTS=1 ./build.sh — пропустить, но выпуск без них не собирать

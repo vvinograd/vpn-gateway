@@ -113,14 +113,80 @@ def vless_to_proxy(link):
     return p
 
 
+LINK_SCHEMES = ('vless://', 'anytls://', 'trojan://', 'hysteria2://', 'hy2://')
+
+
+def _qs_name(link):
+    u = urllib.parse.urlsplit(link.strip())
+    qs = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+    return u, qs, urllib.parse.unquote(u.fragment) or f'{u.hostname}:{u.port}'
+
+
+def _tls_common(p, qs, sni_key='sni'):
+    if qs.get(sni_key) or qs.get('peer'):
+        p['sni'] = qs.get(sni_key) or qs['peer']
+    if qs.get('insecure') in ('1', 'true') or qs.get('allowInsecure') in ('1', 'true'):
+        p['skip-cert-verify'] = True
+    if qs.get('pin'):                               # отпечаток сертификата (SHA-256): самоподписанный, но проверенный
+        p['fingerprint'] = qs['pin'].replace(':', '').lower()
+        p.pop('skip-cert-verify', None)
+    if qs.get('alpn'):
+        p['alpn'] = qs['alpn'].split(',')
+    return p
+
+
+def link_to_proxy(link):
+    """Ссылка любого поддерживаемого вида → прокси mihomo (None — не разобрать)."""
+    s = link.strip()
+    if s.startswith('vless://'):
+        return vless_to_proxy(s)
+    try:
+        u, qs, name = _qs_name(s)
+        if not u.hostname or not u.port:
+            return None
+        pw = urllib.parse.unquote(u.username or '')
+        if u.scheme == 'anytls' and pw:
+            p = {'name': name, 'type': 'anytls', 'server': u.hostname, 'port': int(u.port), 'password': pw,
+                 'udp': True, 'client-fingerprint': qs.get('fp', 'chrome')}
+            return _tls_common(p, qs)
+        if u.scheme == 'trojan' and pw:
+            p = {'name': name, 'type': 'trojan', 'server': u.hostname, 'port': int(u.port), 'password': pw,
+                 'udp': True, 'network': qs.get('type', 'tcp')}
+            if qs.get('fp'):
+                p['client-fingerprint'] = qs['fp']
+            if p['network'] == 'ws':
+                p['ws-opts'] = {'path': qs.get('path', '/')}
+                if qs.get('host'):
+                    p['ws-opts']['headers'] = {'Host': qs['host']}
+            if p['network'] == 'grpc':
+                p['grpc-opts'] = {'grpc-service-name': qs.get('serviceName', '')}
+            return _tls_common(p, qs)
+        if u.scheme in ('hysteria2', 'hy2') and pw:
+            p = {'name': name, 'type': 'hysteria2', 'server': u.hostname, 'port': int(u.port), 'password': pw}
+            if qs.get('obfs'):
+                p['obfs'] = qs['obfs']
+                p['obfs-password'] = qs.get('obfs-password', '')
+            return _tls_common(p, qs)
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+def proxy_proto(p):
+    """Протокол сервера для сводок: VLESS, AnyTLS, Trojan, Hysteria2…"""
+    t = str((p or {}).get('type', '')).lower()
+    return {'vless': 'VLESS', 'anytls': 'AnyTLS', 'trojan': 'Trojan', 'hysteria2': 'Hysteria2', 'tuic': 'TUIC',
+            'ss': 'Shadowsocks', 'shadowsocks': 'Shadowsocks', 'vmess': 'VMess', 'wireguard': 'WireGuard'}.get(t, t or '?')
+
+
 def links_from(text):
     t = text.strip()
-    if 'vless://' not in t:
+    if not any(k in t for k in LINK_SCHEMES):
         try:
             t = base64.b64decode(t + '=' * (-len(t) % 4)).decode('utf-8', 'ignore')
         except Exception:
             return []
-    return [x for x in re.split(r'\s+', t) if x.startswith('vless://')]
+    return [x for x in re.split(r'\s+', t) if x.startswith(LINK_SCHEMES)]
 
 
 def yaml_names(text):
@@ -140,7 +206,7 @@ def yaml_names(text):
 def cmd_analyze(path):
     """Печатает: OK, STUB_APP, LIMIT, EMPTY, а потом имена серверов по одному в строке."""
     text = open(path, encoding='utf-8', errors='ignore').read()
-    names = yaml_names(text) or [p['name'] for p in map(vless_to_proxy, links_from(text)) if p]
+    names = yaml_names(text) or [p['name'] for p in map(link_to_proxy, links_from(text)) if p]
     real = [n for n in names if not STUB_RE.search(n)]
     if real:
         print('OK')
@@ -154,7 +220,7 @@ def cmd_analyze(path):
 
 
 def cmd_links2yaml(src, dst):
-    proxies = [p for p in map(vless_to_proxy, links_from(open(src, encoding='utf-8').read())) if p]
+    proxies = [p for p in map(link_to_proxy, links_from(open(src, encoding='utf-8').read())) if p]
     if not proxies:
         sys.exit('Не найдено ни одной ссылки vless://')
     with open(dst, 'w', encoding='utf-8') as f:
@@ -206,7 +272,7 @@ def write_wg(w):
     head = txt.split('[Peer]')[0].rstrip() + '\n'
     blocks = ''
     for pub, p in w['peers'].items():
-        if p.get('enabled', True):
+        if p.get('enabled', True) and not p.get('wg_off'):     # wg_off — WireGuard выключен клиенту в боте
             blocks += f'\n[Peer]\n# {p["name"]}\nPublicKey = {pub}\n'
             if p.get('psk'):
                 blocks += f'PresharedKey = {p["psk"]}\n'
@@ -612,9 +678,42 @@ LOCAL.update({
 })
 
 
+def cmd_panel_password():
+    """Пароль веб-панели из консоли — когда Telegram недоступен. Хранится только scrypt-хеш."""
+    import getpass
+    import hashlib
+    import secrets
+    pw = getpass.getpass('Новый пароль веб-панели (не короче 10 символов): ')
+    if len(pw) < 10 or len(set(pw)) < 4:
+        sys.exit('Пароль короче 10 символов или почти из одинаковых символов — не сохранён.')
+    if getpass.getpass('Ещё раз: ') != pw:
+        sys.exit('Пароли не совпали — не сохранён.')
+    salt = secrets.token_bytes(16)
+    d = hashlib.scrypt(pw.encode('utf-8'), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    with BotPaused():
+        st = load_state()
+        pnl = st.setdefault('panel', {'on': False, 'port': 8444})
+        pnl['pw'] = f'scrypt$16384$8$1${salt.hex()}${d.hex()}'
+        pnl['on'] = True
+        save_state(st)
+    print(f'Пароль сохранён, панель включена: https://<адрес шлюза в локальной сети или VPN>:{pnl.get("port", 8444)}')
+
+
+def cmd_panel_off():
+    with BotPaused():
+        st = load_state()
+        st.setdefault('panel', {})['on'] = False
+        save_state(st)
+    print('Веб-панель выключена.')
+
+
+LOCAL.update({'panel-password': (cmd_panel_password, (0, 0)), 'panel-off': (cmd_panel_off, (0, 0))})
+
+
 HELP_LOCAL = """Управление VPN-шлюзом из консоли (нужен sudo). Без команды — меню.
   vpngw menu | status | top | peers | add "Имя" phone|pc | qr "Имя" | del "Имя"
   vpngw restart <служба> | logs <служба> [N] | rollback
+  vpngw panel-password | panel-off        веб-панель: задать пароль (и включить) / выключить
 Полная справка — vpngw help (её даёт бот; если он не отвечает, работают команды выше)."""
 
 

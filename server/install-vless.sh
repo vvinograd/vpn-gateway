@@ -8,6 +8,7 @@
 #     sudo bash install-vless.sh show        ссылка и QR-код
 #     sudo bash install-vless.sh rotate      новые ключи (старая ссылка перестанет работать)
 #     sudo bash install-vless.sh update      обновить Xray (при неудаче вернётся прежняя версия)
+#     sudo bash install-vless.sh anytls      поставить запасной протокол AnyTLS (рядом с VLESS)
 #     sudo bash install-vless.sh status      состояние
 #     sudo bash install-vless.sh os-upgrade  обновить Ubuntu/Debian в фоне (ход: os-job)
 #     sudo bash install-vless.sh reboot      перезагрузить сервер через 5 секунд
@@ -703,8 +704,149 @@ do_status() {
     out "MEM $(free -b | awk '/^Mem:/{print $2, $3}')"
     out "DISK $(df -PB1 / | awk 'NR==2{print $2, $4}')"
     out "PASSAUTH $(sshd -T 2>/dev/null | awk '/^passwordauthentication/{print $2}')"
+    at_status
     os_info
     out "OK"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Запасной протокол AnyTLS (с 2.11). Если VLESS Reality заблокируют как протокол, шлюз переходит на AnyTLS этого
+# же сервера. Отдельная служба на mihomo (Xray AnyTLS не умеет), свой порт, самоподписанный сертификат — шлюз
+# сверяет его отпечаток (pin), так что подменить сервер нельзя. VLESS и Xray не затрагиваются.
+AT_DIR=${AT_DIR:-/etc/vpngw-anytls}
+AT_BIN=/usr/local/bin/vpngw-anytls
+AT_UNIT=vpngw-anytls
+AT_VER=${AT_VER:-v1.19.32}
+AT_PORTS="8443 2053 2083 2087 2096 9443 10443"
+
+at_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo amd64-compatible ;;
+        aarch64|arm64) echo arm64 ;;
+        armv7l) echo armv7 ;;
+        *) return 1 ;;
+    esac
+}
+
+at_port() {   # текущий порт или первый свободный
+    local p
+    p=$(grep -oP '^\s+port:\s*\K[0-9]+' "$AT_DIR/config.yaml" 2>/dev/null | head -1)
+    [ -n "$p" ] && { echo "$p"; return 0; }
+    for p in ${ANYTLS_PORT:-} $AT_PORTS; do busy "$p" || { echo "$p"; return 0; }; done
+    return 1
+}
+
+at_link() {
+    local pw port sni pin ip name
+    pw=$(grep -oP '^\s+gw:\s*"?\K[^"]+' "$AT_DIR/config.yaml" 2>/dev/null)
+    port=$(at_port); sni=$(cat "$AT_DIR/sni" 2>/dev/null)
+    pin=$(openssl x509 -noout -fingerprint -sha256 -in "$AT_DIR/cert.pem" 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+    [ -n "$pw" ] && [ -n "$port" ] && [ -n "$pin" ] || return 1
+    ip=$(pub_ip)
+    name=${NAME:-}
+    if [ -z "$name" ] && [ -f "$INFO" ]; then name=$(grep -oP '^LINK=.*#\K.*' "$INFO" | tr -d "'\\\\"); fi
+    name=$(printf '%s' "${name:-$(hostname)}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-34)
+    echo "anytls://$pw@$ip:$port?sni=$sni&pin=$pin&fp=chrome#$name-anytls"
+}
+
+do_anytls() {
+    local arch port pw sni url tmp i
+    arch=$(at_arch) || die "AnyTLS: архитектура $(uname -m) не поддерживается"
+    command -v openssl >/dev/null || run apt-get install -y -qq openssl
+    port=$(at_port) || die "AnyTLS: нет свободного порта из списка $AT_PORTS"
+    mkdir -p "$AT_DIR"; chmod 700 "$AT_DIR"
+    if [ ! -x "$AT_BIN" ] || [ "$("$AT_BIN" -v 2>/dev/null | grep -oP 'v[0-9.]+' | head -1)" != "$AT_VER" ]; then
+        say "AnyTLS: скачиваю mihomo $AT_VER…"
+        url="https://github.com/MetaCubeX/mihomo/releases/download/$AT_VER/mihomo-linux-$arch-$AT_VER.gz"
+        tmp=$(mktemp)
+        curl -fsSL -m 300 -o "$tmp" "$url" >>"$LOG" 2>&1 || { rm -f "$tmp"; die "AnyTLS: не удалось скачать $url"; }
+        gunzip -c "$tmp" >"$AT_BIN.new" 2>>"$LOG" && chmod 755 "$AT_BIN.new" && "$AT_BIN.new" -v >>"$LOG" 2>&1 \
+            || { rm -f "$tmp" "$AT_BIN.new"; die "AnyTLS: скачанный mihomo не запускается"; }
+        rm -f "$tmp"; mv -f "$AT_BIN.new" "$AT_BIN"
+    fi
+    if [ ! -s "$AT_DIR/cert.pem" ]; then
+        # имя в сертификате — сайт маскировки VLESS (или нейтральное): шлюз проверяет отпечаток, а не имя
+        sni=${SNI:-$(grep -oP '^SNI=\K.*' "$INFO" 2>/dev/null | tr -d "'")}; sni=${sni:-www.samsung.com}
+        echo "$sni" >"$AT_DIR/sni"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=$sni" \
+            -addext "subjectAltName=DNS:$sni" -keyout "$AT_DIR/key.pem" -out "$AT_DIR/cert.pem" >>"$LOG" 2>&1 \
+            || die "AnyTLS: не удалось создать сертификат"
+        chmod 600 "$AT_DIR/key.pem"
+    fi
+    pw=$(grep -oP '^\s+gw:\s*"?\K[^"]+' "$AT_DIR/config.yaml" 2>/dev/null)
+    [ -n "$pw" ] || pw=$(openssl rand -hex 24)
+    cat >"$AT_DIR/config.yaml" <<EOF
+# vpn-gateway: запасной протокол AnyTLS (управляет бот шлюза)
+log-level: warning
+ipv6: false
+allow-lan: false
+dns:
+  enable: true
+  ipv6: false
+  nameserver: [1.1.1.1, 8.8.8.8]
+listeners:
+  - name: anytls-in
+    type: anytls
+    port: $port
+    listen: 0.0.0.0
+    users:
+      gw: "$pw"
+    certificate: $AT_DIR/cert.pem
+    private-key: $AT_DIR/key.pem
+rules:
+  - MATCH,DIRECT
+EOF
+    chmod 600 "$AT_DIR/config.yaml"
+    "$AT_BIN" -d "$AT_DIR" -t >>"$LOG" 2>&1 || die "AnyTLS: mihomo отклонил конфиг (см. журнал)"
+    cat >/etc/systemd/system/vpngw-anytls.service <<EOF
+[Unit]
+Description=vpn-gateway: запасной протокол AnyTLS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$AT_BIN -d $AT_DIR
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$AT_DIR
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run systemctl daemon-reload
+    run systemctl enable "$AT_UNIT"
+    run systemctl restart "$AT_UNIT"
+    open_firewall "$port"
+    for i in 1 2 3 4 5 6 7 8 9 10; do busy "$port" && break; sleep 1; done
+    busy "$port" || die "AnyTLS: служба не слушает порт $port (journalctl -u $AT_UNIT)"
+    out "ANYLINK $(at_link)"
+    out "ANYPORT $port"
+    out "OK"
+}
+
+do_anytls_remove() {
+    local port
+    port=$(grep -oP '^\s+port:\s*\K[0-9]+' "$AT_DIR/config.yaml" 2>/dev/null | head -1)
+    systemctl disable --now vpngw-anytls >/dev/null 2>&1
+    rm -f /etc/vpngw-anytls/config.yaml /etc/vpngw-anytls/cert.pem /etc/vpngw-anytls/key.pem /etc/vpngw-anytls/sni \
+        /etc/vpngw-anytls/cache.db /usr/local/bin/vpngw-anytls /etc/systemd/system/vpngw-anytls.service
+    rmdir /etc/vpngw-anytls 2>/dev/null
+    systemctl daemon-reload >/dev/null 2>&1
+    if [ -n "$port" ] && command -v ufw >/dev/null; then run ufw delete allow "$port/tcp"; fi
+    out "OK"
+}
+
+at_status() {   # строки для do_status
+    if [ -f /etc/systemd/system/vpngw-anytls.service ]; then
+        out "ANYTLS $(systemctl is-active vpngw-anytls 2>/dev/null | head -1) $(at_port)"
+        out "ANYLINK $(at_link)"
+    fi
+    return 0
 }
 
 do_uninstall() {
@@ -714,6 +856,7 @@ do_uninstall() {
     systemctl disable --now xray >/dev/null 2>&1
     if fetch_installer; then run bash /tmp/xray-install.sh remove --purge; fi
     systemctl disable --now vpngw-hist.timer >/dev/null 2>&1
+    do_anytls_remove >/dev/null
     rm -rf /usr/local/etc/xray /usr/local/bin/xray /usr/local/share/xray /etc/systemd/system/xray*.service \
         /etc/systemd/system/xray*.service.d /etc/systemd/system/vpngw-hist.* "$HIST_BIN"
     systemctl daemon-reload >/dev/null 2>&1
@@ -775,5 +918,7 @@ case "$MODE" in
     sni-try) do_sni_try ;;
     sni-confirm) do_sni_confirm ;;
     sni-revert) do_sni_revert ;;
-    *) echo "Команды: install | show | rotate | update | status | uninstall | os-upgrade | os-job | reboot"; exit 1 ;;
+    anytls)  do_anytls ;;
+    anytls-remove) do_anytls_remove ;;
+    *) echo "Команды: install | show | rotate | update | status | uninstall | anytls | anytls-remove | os-upgrade | os-job | reboot"; exit 1 ;;
 esac

@@ -166,6 +166,10 @@ The bot logs in with the password once, installs its own key and uses only the k
 (443 or a free one from 8443, 2053…) and a site to mimic, tests the server from Russia, shows which country Google
 sees it in, and adds it to the gateway. Other VPNs on that server (SSTP, WireGuard) are left untouched.
 
+**Backup protocol AnyTLS:** "🛟 Запасной протокол AnyTLS" installs AnyTLS next to VLESS (separate service and
+port, certificate pinned by fingerprint) and adds it to the same subscription, so the gateway falls back to it if
+VLESS Reality itself gets blocked. The bot alerts on a mass failure of a protocol.
+
 **Manually on the server:**
 
 ```bash
@@ -298,6 +302,12 @@ admins get an e-mail explaining this.
 | `sudo vpngw update [check\|mihomo]` / `rollback` / `os` | updates with automatic rollback, Ubuntu |
 | `sudo vpngw restart <service>` / `logs <service> [N]` | bot, mihomo, wg, install, os |
 | `sudo vpngw-setup` | installer menu: the bot menu, clients, updates, rollback, reinstall, uninstall |
+| `sudo vpngw panel-password` / `panel-off` | web panel: set the password and enable / disable |
+
+**Web panel** (Settings → 🌐 Web panel): browser control when Telegram is down — status, servers, clients,
+subscriptions, logs, service restarts, update rollback. It listens only on internal addresses and accepts only
+private source addresses (do not port-forward it), HTTPS, password of 10+ characters (scrypt hash only), optional
+TOTP second factor, lockout after 5 wrong attempts, Telegram alert on every login, sessions bound to the address.
 
 The bot also has a live monitor (🖥 Server → 📊 Monitor, every 3 seconds). mihomo updates itself at night once a
 release is 3 days old and rolls back if the VPN gets worse.

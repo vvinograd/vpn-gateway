@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.10.3'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.11'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
 import hashlib
+import hmac
 import html
+import http.cookies
+import http.server
 import ipaddress
 import platform
 import random
@@ -15,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import secrets
 import shutil
 import signal
 import smtplib
@@ -215,6 +219,17 @@ direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # ---------------- состояние ----------------
 lock = threading.RLock()
+# Конфиг mihomo меняют несколько потоков (маршрутизация, клиенты VLESS, режим TUN): по одному, иначе общий
+# проверочный файл и сам конфиг перезаписывают друг друга. Порядок блокировок всегда: mihomo_lock → lock.
+mihomo_lock = threading.RLock()
+
+
+def with_mihomo_lock(fn):
+    def wrapped(*a, **k):
+        with mihomo_lock:
+            return fn(*a, **k)
+    wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+    return wrapped
 state = {'admins': {}, 'events': [], 'traffic': {}, 'pending': {}, 'rejected': {}, 'last_raw': None,
          'vpn': None, 'email': None, 'wg': None}
 awaiting = {}
@@ -239,11 +254,12 @@ def save_state():
             json.dump(state, f, ensure_ascii=False)
         os.chmod(tmp, 0o600)
         if time.time() - state_rt['bak'] > 3600 and os.path.exists(STATE_FILE):
-            try:                                      # раз в час: прежний файл — в запасную копию
+            try:                                      # раз в час: прежний файл — в запасную копию (если он цел)
+                read_state_file(STATE_FILE)
                 shutil.copy2(STATE_FILE, STATE_BAK)
                 os.chmod(STATE_BAK, 0o600)
                 state_rt['bak'] = time.time()
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 log('запасная копия состояния:', e)
         os.replace(tmp, STATE_FILE)
 
@@ -274,6 +290,7 @@ def load_state():
             state.update(read_state_file(STATE_BAK))
             state_rt['broken'] = {'err': str(e)[:200], 'file': bad,
                                   'bak_ts': os.path.getmtime(STATE_BAK)}
+            state_rt['bak'] = time.time()     # исправную запасную копию не затирать испорченным файлом
             log('состояние взято из запасной копии', STATE_BAK)
         except Exception as e2:
             sys.exit(f'Файл состояния {STATE_FILE} повреждён ({e}), запасной копии нет ({e2}). Бот не запускается, '
@@ -1750,11 +1767,83 @@ def stab_loss(name):
     return (sum(1 for x in w if not x) / len(w)) if w else 0.0
 
 
-def svc_candidates(v, cur):
-    lst = [p for p in servers() if p['name'] != cur and p.get('alive', True) and delay_of(p)
+def svc_candidates(v, cur, n=8):
+    """Кого пробовать вместо cur. Не просто самые быстрые: если сбой у целого протокола или поставщика,
+    шесть быстрейших могут оказаться все с той же бедой. Поэтому сначала — лучший сервер каждого ДРУГОГО
+    протокола, затем лучший каждой другой подписки, затем остальные по скорости."""
+    allp = servers()
+    lst = [p for p in allp if p['name'] != cur and p.get('alive', True) and delay_of(p)
            and p['name'] not in v['excluded'] and not svc_is_bad(p['name'])]
     lst.sort(key=delay_of)
-    return [p['name'] for p in lst[:6]]
+    me = next((p for p in allp if p['name'] == cur), {})
+    my_proto, my_prov = proxy_proto(me), me.get('_prov')
+    out, seen_proto, seen_prov = [], {my_proto}, {my_prov}
+    for p in lst:
+        if proxy_proto(p) not in seen_proto:
+            seen_proto.add(proxy_proto(p))
+            out.append(p['name'])
+    for p in lst:
+        if p.get('_prov') not in seen_prov and p['name'] not in out:
+            seen_prov.add(p.get('_prov'))
+            out.append(p['name'])
+    out += [p['name'] for p in lst if p['name'] not in out]
+    return out[:n]
+
+
+PROTO_MIN = 2              # протокол считаем, если у него столько серверов
+pfail_rt = {}              # протокол → {'down': since, 'told': bool}
+
+
+def proto_stats(lst=None):
+    """{протокол: [живых, всего]} по всем серверам шлюза."""
+    st = {}
+    for p in (lst if lst is not None else servers()):
+        k = proxy_proto(p)
+        a = st.setdefault(k, [0, 0])
+        a[1] += 1
+        if p.get('alive', True) and p.get('history') and delay_of(p):
+            a[0] += 1
+    return st
+
+
+def proto_line(st=None):
+    st = proto_stats() if st is None else st
+    if len(st) < 2 and not any(k != 'VLESS' for k in st):
+        return ''
+    return 'Протоколы: ' + ' · '.join(f'{"🟢" if a[0] else "🔴"} {k} {a[0]}/{a[1]}' for k, a in sorted(st.items()))
+
+
+def proto_tick(now=None):
+    """Массовый отказ целого протокола (а не одного сервера): у протокола с ≥ PROTO_MIN серверами живы ≤ 20%,
+    а у другого протокола серверы есть. Пишем один раз, потом — когда вернулся."""
+    now = now or time.time()
+    st = proto_stats()
+    others_ok = {k: a for k, a in st.items() if a[0]}
+    for k, (alive, total) in st.items():
+        r = pfail_rt.setdefault(k, {'down': 0, 'told': False})
+        if total < PROTO_MIN:
+            continue
+        if alive <= total * 0.2:
+            r['down'] = r['down'] or now
+            alt = {o: a for o, a in others_ok.items() if o != k}
+            if not r['told'] and now - r['down'] >= 180:          # 3 минуты подряд — не случайный провал
+                r['told'] = True
+                if alt:
+                    txt = (f'⚠️ <b>Массовый отказ {h(k)}</b>: доступны {alive} из {total} серверов.\n\n'
+                           + '\n'.join(f'✅ {h(o)}: доступны {a[0]} из {a[1]}' for o, a in alt.items())
+                           + '\n\nШлюз работает через них (автовыбор переключается сам). Похоже, фильтруют сам '
+                             f'протокол {h(k)} или международный канал — это предположение, а не факт.')
+                else:
+                    txt = (f'🔴 <b>Массовый отказ {h(k)}</b>: доступны {alive} из {total} серверов, других протоколов нет.\n\n'
+                           'Поставьте запасной протокол: 🛰 Свои серверы → сервер → 🛟 Запасной протокол AnyTLS.')
+                add_event(f'Массовый отказ {k}: {alive}/{total}')
+                notify('dead', txt)
+        elif alive >= total * 0.5:
+            if r['told']:
+                add_event(f'{k} снова работает: {alive}/{total}')
+                notify('dead', f'✅ <b>{h(k)} снова работает</b>: доступны {alive} из {total} серверов '
+                               f'(отказ длился {fmt_dur(now - r["down"])}).')
+            r.update(down=0, told=False)
 
 
 def svc_preferred(v):
@@ -2047,6 +2136,7 @@ def tun_stack():
     return s.group(1) if s else 'gvisor'
 
 
+@with_mihomo_lock
 def set_tun_stack(stack):
     if stack not in TUN_STACKS:
         raise ValueError('неизвестный режим')
@@ -2151,6 +2241,12 @@ def scr_diag(uid, note=''):
     f2b = f2b_line()
     if f2b:
         lines.append(f2b)
+    try:
+        pl = proto_line()
+        if pl:
+            lines.append(pl)
+    except Exception:
+        pass
     g = state.get('upd_guard')
     if g and g.get('to') == BOT_VERSION:
         lines.append(f'🛡 Страховка обновления {h(g.get("from") or "?")} → {h(BOT_VERSION)}: ещё '
@@ -2555,6 +2651,7 @@ def geo_download():
         f.write(GEO_SRC)
 
 
+@with_mihomo_lock
 def apply_vpn_config(v):
     txt = open(MIHOMO_CFG, encoding='utf-8').read()
     if v.get('routing', 'all') != 'all' or v.get('svc'):
@@ -2568,15 +2665,21 @@ def apply_vpn_config(v):
     if r.returncode != 0 and VLESS_NAME in open(MIHOMO_TEST_CFG, encoding='utf-8').read():
         # вход VLESS не принят — применяем остальное без него (это важнее), VLESS выключаем с причиной
         err = (r.stdout + r.stderr)[-300:]
-        log('mihomo отклонил вход VLESS, работаю без него:', err)
+        log('mihomo отклонил вход VLESS, пробую без него:', err)
         with lock:
+            vl_was = dict(state['vless'])
             state['vless'].update(on=False, err=err.strip())
-            save_state()
-        add_event('VLESS выключен: mihomo не принял его настройки')
         new = render_config(txt, v)
         with open(MIHOMO_TEST_CFG, 'w', encoding='utf-8') as f:
             f.write(new)
         r = run([binary, '-d', GEO_DIR, '-f', MIHOMO_TEST_CFG, '-t'], 180)
+        with lock:
+            if r.returncode == 0:              # без VLESS принят — значит, дело было в нём: выключаем с причиной
+                save_state()
+                add_event('VLESS выключен: mihomo не принял его настройки')
+            else:                              # без него тоже ошибка — VLESS ни при чём, возвращаем как было
+                state['vless'] = vl_was
+                new = render_config(txt, v)
     if r.returncode != 0 and PROBE_NAME in new:
         # старый mihomo не понимает вход для диагностики — работаем без него, остальное важнее
         log('mihomo отклонил вход диагностики, работаю без него:', (r.stdout + r.stderr)[-200:])
@@ -3665,6 +3768,7 @@ def vless_link(pub, via=None):
     return f'vless://{p["vless"]["uuid"]}@{host}:{vless_port_ext()}?{qs}#' + q(f'{GW_NAME} {p["name"]}'[:60])
 
 
+@with_mihomo_lock
 def vless_reload():
     """Пересобрать конфиг mihomo со списком клиентов VLESS: без перезапуска (горячая загрузка), а если
     не вышло — обычным применением с перезапуском."""
@@ -4414,6 +4518,7 @@ def scr_settings(uid, note=''):
         kb.append([btn('📧 Почтовые уведомления', 'em')])
         kb.append([btn('💾 Резервные копии', 'bk')])
         kb.append([btn('🏢 Шлюзы: несколько серверов в одном боте', 'gw:set')])
+        kb.append([btn('🌐 Веб-панель' + (' 🟢' if panel_ready() else ''), 'pnl')])
     kb.append([btn(f'🎨 Вид экранов: {STYLES.get((state["admins"].get(str(uid)) or {}).get("style", "plain"))[0]}',
                    'sty')])
     kb.append([btn('🧹 Чистый чат', 'cl')])
@@ -5799,6 +5904,72 @@ def vless_to_proxy(link):
     return p
 
 
+LINK_SCHEMES = ('vless://', 'anytls://', 'trojan://', 'hysteria2://', 'hy2://')
+
+
+def _qs_name(link):
+    u = urllib.parse.urlsplit(link.strip())
+    qs = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+    return u, qs, urllib.parse.unquote(u.fragment) or f'{u.hostname}:{u.port}'
+
+
+def _tls_common(p, qs, sni_key='sni'):
+    if qs.get(sni_key) or qs.get('peer'):
+        p['sni'] = qs.get(sni_key) or qs['peer']
+    if qs.get('insecure') in ('1', 'true') or qs.get('allowInsecure') in ('1', 'true'):
+        p['skip-cert-verify'] = True
+    if qs.get('pin'):                               # отпечаток сертификата (SHA-256): самоподписанный, но проверенный
+        p['fingerprint'] = qs['pin'].replace(':', '').lower()
+        p.pop('skip-cert-verify', None)
+    if qs.get('alpn'):
+        p['alpn'] = qs['alpn'].split(',')
+    return p
+
+
+def link_to_proxy(link):
+    """Ссылка любого поддерживаемого вида → прокси mihomo (None — не разобрать)."""
+    s = link.strip()
+    if s.startswith('vless://'):
+        return vless_to_proxy(s)
+    try:
+        u, qs, name = _qs_name(s)
+        if not u.hostname or not u.port:
+            return None
+        pw = urllib.parse.unquote(u.username or '')
+        if u.scheme == 'anytls' and pw:
+            p = {'name': name, 'type': 'anytls', 'server': u.hostname, 'port': int(u.port), 'password': pw,
+                 'udp': True, 'client-fingerprint': qs.get('fp', 'chrome')}
+            return _tls_common(p, qs)
+        if u.scheme == 'trojan' and pw:
+            p = {'name': name, 'type': 'trojan', 'server': u.hostname, 'port': int(u.port), 'password': pw,
+                 'udp': True, 'network': qs.get('type', 'tcp')}
+            if qs.get('fp'):
+                p['client-fingerprint'] = qs['fp']
+            if p['network'] == 'ws':
+                p['ws-opts'] = {'path': qs.get('path', '/')}
+                if qs.get('host'):
+                    p['ws-opts']['headers'] = {'Host': qs['host']}
+            if p['network'] == 'grpc':
+                p['grpc-opts'] = {'grpc-service-name': qs.get('serviceName', '')}
+            return _tls_common(p, qs)
+        if u.scheme in ('hysteria2', 'hy2') and pw:
+            p = {'name': name, 'type': 'hysteria2', 'server': u.hostname, 'port': int(u.port), 'password': pw}
+            if qs.get('obfs'):
+                p['obfs'] = qs['obfs']
+                p['obfs-password'] = qs.get('obfs-password', '')
+            return _tls_common(p, qs)
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+def proxy_proto(p):
+    """Протокол сервера для сводок: VLESS, AnyTLS, Trojan, Hysteria2…"""
+    t = str((p or {}).get('type', '')).lower()
+    return {'vless': 'VLESS', 'anytls': 'AnyTLS', 'trojan': 'Trojan', 'hysteria2': 'Hysteria2', 'tuic': 'TUIC',
+            'ss': 'Shadowsocks', 'shadowsocks': 'Shadowsocks', 'vmess': 'VMess', 'wireguard': 'WireGuard'}.get(t, t or '?')
+
+
 def mlkem_migrate():
     """Подписки из ссылок vless://, сохранённые до 2.4.1: добавить support-x25519mlkem768, без перезапуска mihomo."""
     for sb in list(subs()):
@@ -5857,13 +6028,13 @@ def sub_names(text):
             names.append(n)
         return names
     raw = text.strip()
-    if 'vless://' not in raw:
+    if not any(k in raw for k in LINK_SCHEMES):
         try:
             import base64
             raw = base64.b64decode(raw + '=' * (-len(raw) % 4)).decode('utf-8', 'ignore')
         except Exception:
             return []
-    return [p['name'] for p in map(vless_to_proxy, re.split(r'\s+', raw)) if p]
+    return [p['name'] for p in map(link_to_proxy, re.split(r'\s+', raw)) if p]
 
 
 def fetch_subscription(url):
@@ -5909,19 +6080,19 @@ def new_sub_id():
 
 
 def save_sub(pid, name, text, chat):
-    """Проверяет ссылку (или ссылки vless://) и применяет. pid=None — новая подписка."""
-    links = [x for x in re.split(r'\s+', text.strip()) if x.startswith('vless://')]
+    """Проверяет ссылку (или ссылки vless://, anytls://, trojan://, hysteria2://) и применяет. pid=None — новая."""
+    links = [x for x in re.split(r'\s+', text.strip()) if x.startswith(LINK_SCHEMES)]
     if links:
-        proxies = [p for p in map(vless_to_proxy, links) if p]
+        proxies = [p for p in map(link_to_proxy, links) if p]
         if not proxies:
-            raise RuntimeError('не нашёл корректных ссылок vless://')
+            raise RuntimeError('не нашёл корректных ссылок (vless://, anytls://, trojan://, hysteria2://)')
         content = 'proxies:\n' + ''.join(f'  - {json.dumps(p, ensure_ascii=False)}\n' for p in proxies)
         entry = {'type': 'file', 'url': '', 'ua': SUB_UAS[0]}
         names = [p['name'] for p in proxies]
     else:
         url = text.strip()
         if not re.match(r'^https?://\S+$', url):
-            raise RuntimeError('нужна ссылка вида https://… или ссылки vless://')
+            raise RuntimeError('нужна ссылка вида https://… или ссылки vless://, anytls://, trojan://, hysteria2://')
         ua, content, names = fetch_subscription(url)
         entry = {'type': 'http', 'url': url, 'ua': ua}
     v = vpn()
@@ -5938,7 +6109,7 @@ def save_sub(pid, name, text, chat):
     path = os.path.join(PROV_DIR, f'{pid}.yaml')
     if not content.lstrip().startswith('proxies:') and '\nproxies:' not in content:
         content = 'proxies:\n' + ''.join(f'  - {json.dumps(p, ensure_ascii=False)}\n'
-                                          for p in map(vless_to_proxy, re.split(r'\s+', content)) if p)
+                                          for p in map(link_to_proxy, re.split(r'\s+', content)) if p)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(content)
     os.chmod(path, 0o600)
@@ -6317,9 +6488,9 @@ def mihomo_log_reason(path):
 def vless_check(link, geo=True):
     """Проверяет ссылку vless через отдельный временный mihomo (основной VPN не трогается).
     → {'ok', 'ms', 'ip', 'gl', 'err'}. gl — страна, которую видит Google (по YouTube)."""
-    p = vless_to_proxy(link)
+    p = link_to_proxy(link)
     if not p:
-        return {'ok': False, 'err': 'некорректная ссылка vless://'}
+        return {'ok': False, 'err': 'некорректная ссылка'}
     p = dict(p, name='T')
     port = free_port()
     base = '/var/lib/vpnbot' if os.path.isdir('/var/lib/vpnbot') else None
@@ -6434,6 +6605,17 @@ def link_in_sub(pid, link):
             and re.search(r'"port":\s*' + str(p.get('port')) + r'\b', cur) is not None)
 
 
+def anytls_in_sub(pid, link):
+    """Стоит ли в подписке шлюза эта ссылка AnyTLS (тот же пароль, порт и отпечаток сертификата)."""
+    p = link_to_proxy(link) or {}
+    try:
+        cur = open(os.path.join(PROV_DIR, f'{pid}.yaml'), encoding='utf-8').read() if pid else ''
+    except OSError:
+        return False
+    return (p.get('type') == 'anytls' and json.dumps(p['password']) in cur
+            and json.dumps(p.get('fingerprint', '-')) in cur and re.search(r'"port":\s*' + str(p['port']) + r'\b', cur) is not None)
+
+
 def subs_with_host(host, skip=None):
     """Имена подписок шлюза со ссылками на этот сервер (кроме skip) — чтобы заметить дубли."""
     out = []
@@ -6453,7 +6635,9 @@ def vs_attach(vid, link, gl=None):
     """Добавляет сервер в шлюз отдельной подпиской (или обновляет ссылку в существующей)."""
     x = vps_all()[vid]
     pid = x.get('sub') if sub_by_id(x.get('sub') or '') else sub_for_host(x['host'])
-    same = link_in_sub(pid, link)
+    at = (x.get('anytls') or {}).get('link') or ''
+    same = link_in_sub(pid, link) and (not at or anytls_in_sub(pid, at))
+    link = link + ('\n' + at if at else '')     # запасной протокол того же сервера — в ту же подписку
     if pid and same:
         pass                            # ссылка уже стоит в шлюзе — лишний раз VPN не перезапускаем
     elif pid:
@@ -6806,8 +6990,17 @@ def scr_vs_one(uid, vid, note=''):
         lines.append(f'VLESS: порт {vl.get("port")}, маскировка {h(vl.get("sni", ""))}, Xray {h(vl.get("ver") or "?")}')
     else:
         lines.append('VLESS: не установлен')
+    at = x.get('anytls') or {}
+    if at:
+        atr = last.get('anytls') or {}
+        lines.append(f'🛟 Запасной протокол AnyTLS: порт {at.get("port") or "?"}, '
+                     + (f'🟢 работает, {atr.get("ms")} мс' if atr.get('ok') else
+                        f'🔴 {h(atr.get("err") or at.get("state") or "?")}' if atr else 'не проверен'))
+    elif vl:
+        lines.append('🛟 Запасной протокол: нет. Если VLESS заблокируют как протокол, этот сервер не поможет — '
+                     'поставьте рядом AnyTLS (кнопка ниже).')
     lines.append(f'В шлюзе: подписка «{h(sb["name"])}»' if sb else 'В шлюзе: не добавлен')
-    if last:
+    if last.get('ts'):
         lines.append('')
         lines.append(f'Проверка {fmt_ago(last.get("ts"))}: ' + (
             f'🟢 работает, {last.get("ms")} мс' if last.get('ok') else f'🔴 {h(last.get("err") or "не работает")}'))
@@ -6846,6 +7039,7 @@ def scr_vs_one(uid, vid, note=''):
         newer = rel and vl.get('ver') and vtuple(rel) > vtuple(vl['ver'])
         kb.append([btn('🎭 Другая маскировка', f'vs:sni:{vid}'),
                    btn(f'⬆️ Xray {rel}' if newer else '⬆️ Обновить Xray', f'vs:upd:{vid}')])
+        kb.append([btn('🛟 Удалить AnyTLS', f'vs:atdel:{vid}') if at else btn('🛟 Запасной протокол AnyTLS', f'vs:at:{vid}')])
         if sb and (v.get('svc') or {}).get('google') != sb['id']:
             kb.append([btn('🎯 Google и Gemini через него', f'vs:goo:{vid}')])
         if not sb:
@@ -6903,6 +7097,14 @@ def vs_check(vid):
             x['vless'] = None          # Xray не установлен или настроен не этим ботом
         if st.get('PASSAUTH'):
             x['pass_off'] = st['PASSAUTH'] == 'no'
+        if 'ANYTLS' in st:
+            a = st['ANYTLS'].split()
+            x['anytls'] = dict(x.get('anytls') or {}, state=a[0] if a else '?',
+                               port=int(a[1]) if len(a) > 1 and a[1].isdigit() else 0)
+            if st.get('ANYLINK', '').startswith('anytls://'):
+                x['anytls']['link'] = st['ANYLINK']
+        else:
+            x.pop('anytls', None)
         if 'REBOOT' in st:
             x['sysi'] = vs_parse_os(st)
         save_state()
@@ -6922,8 +7124,17 @@ def vs_check(vid):
         if link:
             res.update(vless_check(link))
             res['link_host'] = list(vs_link_host(link))
-            if x.get('sub') and sub_by_id(x['sub']) and not link_in_sub(x['sub'], link):
+            at = (x.get('anytls') or {}).get('link')
+            if x.get('sub') and sub_by_id(x['sub']) and (not link_in_sub(x['sub'], link)
+                                                         or (at and not anytls_in_sub(x['sub'], at))):
                 res['stale'] = True     # на сервере другие ключи/маска/порт, чем в шлюзе
+    at = x.get('anytls') or {}
+    if at.get('link'):
+        if at.get('state') != 'active':
+            res['anytls'] = {'ok': False, 'err': f'служба AnyTLS: {at.get("state")}'}
+        else:
+            c = vless_check(at['link'], geo=False)
+            res['anytls'] = {'ok': c.get('ok'), 'ms': c.get('ms'), 'err': c.get('err', '')}
     with lock:
         x['last'] = res
         save_state()
@@ -6947,7 +7158,8 @@ def vs_action(uid, vid, act, chat, mid):
             'att': '➕ Проверяю сервер и добавляю в шлюз…', 'goo': '🎯 Направляю Google через сервер и применяю…',
             'paoff': '🔒 Выключаю вход по паролю…', 'paon': '🔓 Возвращаю вход по паролю…',
             'off': '🔌 Удаляю ключ бота с сервера…', 'osup': '📦 Обновляю систему на сервере…',
-            'rb': '🔁 Перезагружаю сервер…'}
+            'rb': '🔁 Перезагружаю сервер…', 'at': '🛟 Ставлю запасной протокол AnyTLS (1–2 минуты)…',
+            'atdel': '🛟 Удаляю AnyTLS с сервера…'}
     edit(chat, mid, msgs.get(act, '⏳ Выполняю…'))
     VS_BUSY.add(key)
     try:
@@ -7023,6 +7235,22 @@ def vs_action(uid, vid, act, chat, mid):
                 save_state()
             add_event(f'{who} удалил VLESS с {x["host"]}')
             return scr_vs_one(uid, vid, note)
+        if act == 'at':
+            return vs_anytls_install(uid, vid, vs, chat, mid, msgs[act])
+        if act == 'atdel':
+            vs_call(vs, 'anytls-remove', timeout=120)
+            with lock:
+                x.pop('anytls', None)
+                (x.get('last') or {}).pop('anytls', None)
+                save_state()
+            note = '🛟 AnyTLS удалён с сервера.'
+            if x.get('vless') and sub_by_id(x.get('sub') or ''):
+                link = vs_call(vs, 'show', timeout=60).get('LINK', '')
+                if link:
+                    save_sub(x['sub'], sub_by_id(x['sub'])['name'], link, None)
+                    note += ' В шлюзе остался только VLESS.'
+            add_event(f'{who}: {x["host"]} — удалён AnyTLS')
+            return scr_vs_one(uid, vid, note)
         if act == 'goo':
             pid = x.get('sub')
             if not sub_by_id(pid or ''):
@@ -7084,6 +7312,7 @@ def vs_action(uid, vid, act, chat, mid):
 
 
 VS_CONFIRM = {
+    'atdel': '🛟 <b>Удалить запасной протокол AnyTLS с сервера?</b>\n\nVLESS останется.',
     'rot': ('🔑 <b>Новые ключи?</b>\n\nНа сервере будут созданы новые ключи, старая ссылка перестанет работать. '
             'Ссылка в шлюзе обновится сама (VPN прервётся на 5–10 секунд). Если эту ссылку вы давали '
             'кому-то ещё, им понадобится новая.'),
@@ -7159,9 +7388,40 @@ def handle_vs(uid, data, chat, mid):
     if act.endswith('!'):
         act = act[:-1]
     if act in ('chk', 'rot', 'sni', 'upd', 'ins', 'del', 'att', 'goo', 'paoff', 'paon', 'off', 'osup', 'rb',
-               'snok', 'snnext', 'snno', 'fix'):
+               'snok', 'snnext', 'snno', 'fix', 'at', 'atdel'):
         return vs_action(uid, vid, act, chat, mid)
     return scr_vs_one(uid, vid)
+
+
+def vs_anytls_install(uid, vid, vs, chat, mid, title):
+    """Ставит AnyTLS рядом с VLESS, проверяет из России и добавляет в ту же подписку шлюза."""
+    x = vps_all()[vid]
+    env = {'ADDR': x['host'], 'NAME': re.sub(r'[^A-Za-z0-9._-]+', '-', x.get('name') or 'vpn')[:34]}
+    data = vs_call(vs, 'anytls', env, timeout=600, on_step=lambda t: edit(chat, mid, f'{title}\n\n<i>{h(t)}</i>'))
+    link = data.get('ANYLINK', '')
+    if not link.startswith('anytls://'):
+        return scr_vs_one(uid, vid, '🔴 Сервер не вернул ссылку AnyTLS.')
+    port = int(data.get('ANYPORT') or 0)
+    with lock:
+        x['anytls'] = {'state': 'active', 'port': port, 'link': link, 'ts': time.time()}
+        save_state()
+    edit(chat, mid, f'{title}\n\n<i>Проверяю AnyTLS из России…</i>')
+    chk = vless_check(link, geo=False)
+    with lock:
+        x.setdefault('last', {})['anytls'] = {'ok': chk.get('ok'), 'ms': chk.get('ms'), 'err': chk.get('err', '')}
+        save_state()
+    if not chk.get('ok'):
+        return scr_vs_one(uid, vid, f'⚠️ AnyTLS установлен (порт {port}), но из России не отвечает: '
+                                    f'{h(chk.get("err", ""))}. Проверьте файрвол хостинга для TCP {port}. В шлюз не добавлял.')
+    note = f'✅ AnyTLS установлен (порт {port}, {chk.get("ms")} мс из России).'
+    if x.get('vless') and sub_by_id(x.get('sub') or ''):
+        vlink = vs_call(vs, 'show', timeout=60).get('LINK', '')
+        if vlink:
+            vs_attach(vid, vlink)
+            note += (' Добавлен в шлюз рядом с VLESS: если VLESS перестанет проходить, шлюз сам перейдёт '
+                     'на AnyTLS этого сервера.')
+    add_event(f'{admin_name(uid)}: {x["host"]} — поставлен запасной протокол AnyTLS')
+    return scr_vs_one(uid, vid, note)
 
 
 def vs_ask_user(ctx):
@@ -10376,6 +10636,7 @@ def block_loop():
             if c['ext']:
                 ch_tick()
             idle_weekly()
+            proto_tick()
         except Exception:
             log('block_loop:', traceback.format_exc())
         time.sleep(30)
@@ -11084,14 +11345,818 @@ def mv_job(uid, chat, mid, nid):
     add_event(f'{admin_name(uid)}: шлюз {n["name"]} переехал {old_host} → {ctx["host"]}')
 
 
-SCREENS = {'blk': scr_block, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
+# --- Веб-панель (с 2.11) ---------------------------------------------------------------------------------
+# Запасное управление шлюзом из браузера, когда Telegram недоступен. Безопасность — главное:
+#  · слушает только внутренние адреса шлюза (VPN, локальная сеть, 127.0.0.1) и пускает только частные адреса —
+#    из интернета панели не видно; проверяется и заголовок Host (защита от DNS rebinding);
+#  · HTTPS (свой сертификат, его отпечаток показывает бот — браузер предупредит, это нормально);
+#  · пароль не короче 10 символов, хранится только как scrypt-хеш; по желанию второй фактор (TOTP-код);
+#  · 5 неверных попыток с адреса — блокировка на 15 минут, 20 за час со всех адресов — вход закрыт на час;
+#    о каждом входе и неудачной попытке бот пишет в Telegram;
+#  · сеанс: случайный токен в cookie (Secure, HttpOnly, SameSite=Strict), привязан к адресу, 30 минут без
+#    действий / 12 часов максимум; все действия — POST с CSRF-токеном и проверкой Origin;
+#  · строгий CSP без скриптов, запрет встраивания во фреймы, ничего не кешируется.
+PANEL_PORT_DEFAULT = 8444
+PANEL_CERT = '/etc/vpngw/panel.crt'
+PANEL_KEY = '/etc/vpngw/panel.key'
+PANEL_MIN_PW = 10
+PANEL_IDLE = 1800
+PANEL_MAX_AGE = 12 * 3600
+PANEL_IP_FAILS = 5
+PANEL_IP_BLOCK = 900
+PANEL_ALL_FAILS = 20
+PANEL_ALL_BLOCK = 3600
+PANEL_BODY_MAX = 64 * 1024
+PANEL_COOKIE = 'vpngw_s'
+PANEL_WEAK = {'1234567890', '0123456789', 'qwertyuiop', 'password12', 'password123', 'administrator',
+              'qwerty1234', '1q2w3e4r5t', 'йцукенгшщз', 'abcdefghij', 'passw0rd123', 'admin12345'}
+panel_rt = {'srv': {}, 'sess': {}, 'fails': {}, 'all': [], 'all_lock': 0, 'totp_last': 0, 'told': {}}
+
+
+def panel_cfg():
+    return state.setdefault('panel', {'on': False, 'port': PANEL_PORT_DEFAULT})
+
+
+def pw_hash(pw, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    d = hashlib.scrypt(pw.encode('utf-8'), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return f'scrypt$16384$8$1${salt.hex()}${d.hex()}'
+
+
+def pw_check(pw, stored):
+    try:
+        alg, n, r, p, salt, d = (stored or '').split('$')
+        if alg != 'scrypt':
+            return False
+        got = hashlib.scrypt(pw.encode('utf-8'), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p),
+                             dklen=len(d) // 2)
+        return hmac.compare_digest(got.hex(), d)
+    except (ValueError, TypeError):
+        return False
+
+
+def pw_problem(pw):
+    """Почему пароль не годится ('' — годится)."""
+    if len(pw) < PANEL_MIN_PW:
+        return f'пароль короче {PANEL_MIN_PW} символов'
+    if len(pw) > 200:
+        return 'пароль длиннее 200 символов'
+    if len(set(pw)) < 4:
+        return 'в пароле почти одни одинаковые символы'
+    if pw.lower() in PANEL_WEAK or pw.isdigit() and len(set(pw)) < 6:
+        return 'пароль из списка самых простых'
+    return ''
+
+
+def totp_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip('=')
+
+
+def totp_at(secret, counter):
+    key = base64.b32decode(secret + '=' * (-len(secret) % 8), casefold=True)
+    dig = hmac.new(key, counter.to_bytes(8, 'big'), hashlib.sha1).digest()
+    o = dig[-1] & 0x0F
+    return f'{(int.from_bytes(dig[o:o + 4], "big") & 0x7FFFFFFF) % 1000000:06d}'
+
+
+def totp_check(secret, code, now=None, use=True):
+    """Код из приложения-аутентификатора (RFC 6238, 30 с, ±1 шаг). Один код дважды не принимается."""
+    code = re.sub(r'\s+', '', code or '')
+    if not secret or not re.fullmatch(r'\d{6}', code):
+        return False
+    t = int((now or time.time()) // 30)
+    for c in (t - 1, t, t + 1):
+        if hmac.compare_digest(totp_at(secret, c), code) and c > panel_rt['totp_last']:
+            if use:
+                panel_rt['totp_last'] = c
+            return True
+    return False
+
+
+def panel_ip_ok(ip):
+    """Пускаем только частные адреса: локальная сеть, клиенты VPN, сам шлюз."""
+    try:
+        a = ipaddress.ip_address(ip)
+        if a.version == 6 and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        # «не глобальный» = частные сети, CGNAT 100.64/10, loopback; любой адрес из интернета — отказ
+        return not a.is_global and not a.is_multicast and not a.is_unspecified
+    except ValueError:
+        return False
+
+
+def panel_binds():
+    """Внутренние адреса шлюза, на которых слушает панель (публичные — никогда)."""
+    out = ['127.0.0.1']
+    for ln in run(['ip', '-4', '-o', 'addr', 'show'], 5).stdout.splitlines():
+        m = re.search(r'\sinet\s+(\d+\.\d+\.\d+\.\d+)/', ln)
+        if m and m.group(1) not in out and panel_ip_ok(m.group(1)) and not m.group(1).startswith('127.'):
+            if re.search(r'\s(docker\d*|br-\w+|veth\w*|mihomo|Meta|utun)\s', ln):
+                continue                      # служебные интерфейсы (TUN mihomo, docker) — не для людей
+            out.append(m.group(1))
+    return out
+
+
+def panel_cert():
+    if not (os.path.exists(PANEL_CERT) and os.path.exists(PANEL_KEY)):
+        os.makedirs(os.path.dirname(PANEL_CERT), exist_ok=True)
+        r = run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+                 '-days', '3650', '-subj', '/CN=vpngw-panel', '-keyout', PANEL_KEY, '-out', PANEL_CERT], 60)
+        if r.returncode != 0:
+            raise RuntimeError('не удалось создать сертификат: ' + (r.stderr or '')[-200:])
+        os.chmod(PANEL_KEY, 0o600)
+    return PANEL_CERT, PANEL_KEY
+
+
+def panel_fp():
+    try:
+        mt = os.path.getmtime(PANEL_CERT)
+        if panel_rt.get('fp', (0, ''))[0] != mt:
+            r = run(['openssl', 'x509', '-noout', '-fingerprint', '-sha256', '-in', PANEL_CERT], 10)
+            panel_rt['fp'] = (mt, r.stdout.strip().split('=', 1)[1] if '=' in r.stdout else '')
+        return panel_rt['fp'][1]
+    except Exception:
+        return ''
+
+
+def panel_urls():
+    port = panel_cfg().get('port', PANEL_PORT_DEFAULT)
+    return [f'https://{a}:{port}' for a in sorted(panel_rt['srv']) if a != '127.0.0.1']
+
+
+def panel_ready():
+    c = panel_cfg()
+    return bool(c.get('on') and c.get('pw'))
+
+
+# сеансы: в памяти, по SHA-256 токена (сам токен нигде не хранится)
+def panel_sess_new(ip, ua):
+    tok = secrets.token_urlsafe(32)
+    panel_rt['sess'][hashlib.sha256(tok.encode()).hexdigest()] = {
+        'ip': ip, 'ua': (ua or '')[:200], 'ts': time.time(), 'last': time.time(), 'csrf': secrets.token_urlsafe(24)}
+    return tok
+
+
+def panel_sess(tok, ip, touch=True):
+    if not tok:
+        return None
+    key = hashlib.sha256(tok.encode()).hexdigest()
+    s = panel_rt['sess'].get(key)
+    now = time.time()
+    if not s:
+        return None
+    if s['ip'] != ip or now - s['last'] > PANEL_IDLE or now - s['ts'] > PANEL_MAX_AGE or not panel_ready():
+        panel_rt['sess'].pop(key, None)
+        return None
+    if touch:
+        s['last'] = now
+    return s
+
+
+def panel_logout_all():
+    n = len(panel_rt['sess'])
+    panel_rt['sess'].clear()
+    return n
+
+
+def panel_blocked(ip, now=None):
+    """'' — можно пробовать, иначе причина отказа."""
+    now = now or time.time()
+    if now < panel_rt['all_lock']:
+        return f'вход временно закрыт: слишком много неверных попыток (ещё {fmt_dur(panel_rt["all_lock"] - now)})'
+    f = panel_rt['fails'].get(ip)
+    if f and f.get('until', 0) > now:
+        return f'слишком много неверных попыток с вашего адреса — подождите {fmt_dur(f["until"] - now)}'
+    return ''
+
+
+def panel_fail(ip, ua, now=None):
+    now = now or time.time()
+    f = panel_rt['fails'].setdefault(ip, {'n': 0, 'first': now})
+    if now - f['first'] > PANEL_IP_BLOCK:
+        f.update(n=0, first=now)
+    f['n'] += 1
+    panel_rt['all'] = [t for t in panel_rt['all'] if now - t < 3600] + [now]
+    msg = None
+    if f['n'] >= PANEL_IP_FAILS:
+        f['until'] = now + PANEL_IP_BLOCK
+        msg = f'🚫 <b>Веб-панель: адрес {h(ip)} заблокирован на 15 минут</b> — {f["n"]} неверных попыток входа.'
+    elif f['n'] == 1:
+        msg = f'⚠️ <b>Веб-панель: неверный пароль</b> с адреса {h(ip)} ({h((ua or "?")[:60])}).'
+    if len(panel_rt['all']) >= PANEL_ALL_FAILS and now >= panel_rt['all_lock']:
+        panel_rt['all_lock'] = now + PANEL_ALL_BLOCK
+        msg = (f'🚨 <b>Веб-панель: вход закрыт на час</b> — {len(panel_rt["all"])} неверных попыток за час '
+               'с разных адресов. Похоже на подбор пароля. Если это не вы — смените пароль панели.')
+    if msg:
+        add_event(plain(msg))
+        notify('actions', msg)
+
+
+def panel_login(ip, ua, pw, code=''):
+    """→ (токен, '') или (None, текст ошибки для страницы)."""
+    why = panel_blocked(ip)
+    if why:
+        return None, why
+    c = panel_cfg()
+    ok = pw_check(pw or '', c.get('pw'))
+    if ok and c.get('totp'):
+        ok = totp_check(c['totp'], code)
+    if not ok:
+        panel_fail(ip, ua)
+        return None, 'Неверный пароль или код.'
+    panel_rt['fails'].pop(ip, None)
+    tok = panel_sess_new(ip, ua)
+    add_event(f'Вход в веб-панель с {ip}')
+    notify('actions', f'🔐 <b>Вход в веб-панель</b> с адреса {h(ip)} ({h((ua or "?")[:60])}). '
+                      'Если это не вы — ⚙️ Настройки → 🌐 Веб-панель → «Завершить все сеансы» и смените пароль.')
+    return tok, ''
+
+
+def panel_hosts():
+    port = panel_cfg().get('port', PANEL_PORT_DEFAULT)
+    return {f'{a}:{port}' for a in panel_rt['srv']} | {f'localhost:{port}'}
+
+
+PANEL_CSS = """body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
+header{background:#1d2330;color:#fff;padding:10px 18px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header a{color:#cfe0ff;text-decoration:none}header b{margin-right:auto}main{max-width:980px;margin:18px auto;padding:0 14px}
+.card{background:#fff;border-radius:10px;padding:14px 18px;margin-bottom:14px;box-shadow:0 1px 2px #0001}
+table{border-collapse:collapse;width:100%}td,th{padding:6px 8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+button{font:inherit;padding:5px 12px;border-radius:7px;border:1px solid #b9c2d0;background:#fff;cursor:pointer}
+button.p{background:#2457d6;color:#fff;border-color:#2457d6}button.d{color:#b3261e;border-color:#e5b2ad}
+input,textarea{font:inherit;padding:6px 8px;border:1px solid #b9c2d0;border-radius:7px;width:100%;box-sizing:border-box}
+form.i{display:inline}.ok{color:#1b7f3b}.bad{color:#b3261e}.muted{color:#6b7385}pre{white-space:pre-wrap;font-size:12px;background:#111;color:#ddd;padding:10px;border-radius:8px;max-height:520px;overflow:auto}
+.login{max-width:360px;margin:12vh auto}.msg{padding:8px 12px;border-radius:8px;background:#fff4d6;margin-bottom:12px}
+"""
+
+
+def panel_page(title, body, sess=None, msg=''):
+    nav = ''
+    if sess:
+        nav = ''.join(f'<a href="{u}">{t}</a>' for u, t in (('/', 'Состояние'), ('/servers', 'Серверы'),
+                                                             ('/clients', 'Клиенты'), ('/subs', 'Подписки'),
+                                                             ('/logs', 'Журнал'), ('/svc', 'Обслуживание')))
+        nav += (f'<form class="i" method="post" action="/logout"><input type="hidden" name="csrf" '
+                f'value="{h(sess["csrf"])}"><button>Выйти</button></form>')
+    m = f'<div class="msg">{h(msg)}</div>' if msg else ''
+    return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width,initial-scale=1"><title>{h(title)} · {h(GW_NAME)}</title>'
+            f'<link rel="stylesheet" href="/s.css"></head><body><header><b>🛡 {h(GW_NAME)}</b>{nav}</header>'
+            f'<main>{m}{body}</main></body></html>')
+
+
+def panel_form(sess, action, fields, label, cls='', confirm=''):
+    hid = ''.join(f'<input type="hidden" name="{h(k)}" value="{h(str(v))}">' for k, v in fields.items())
+    return (f'<form class="i" method="post" action="{h(action)}"><input type="hidden" name="csrf" '
+            f'value="{h(sess["csrf"])}">{hid}<button class="{cls}">{h(label)}</button></form>')
+
+
+def panel_dash(sess):
+    rows = []
+    for u in ('mihomo', 'wg-quick@wg0', 'vpnbot') + ((AWG_UNIT,) if awg_on() else ()):
+        st = run(['systemctl', 'is-active', u], 5).stdout.strip() or '?'
+        rows.append(f'<tr><td>{h(u)}</td><td class="{"ok" if st == "active" else "bad"}">{h(st)}</td></tr>')
+    try:
+        v = vpn()
+        cur = api(f'/proxies/{SELECT_GROUP}')['now']
+        if cur == AUTO_GROUP:
+            cur = 'автовыбор → ' + api(f'/proxies/{AUTO_GROUP}')['now']
+        srv = f'{h(cur)} · режим «{h(MODES.get(v["mode"], v["mode"]))}»'
+    except Exception:
+        srv = '<span class="bad">mihomo не отвечает</span>'
+    lv = peers_live()
+    on = sum(1 for x in lv.values() if x and x.get('age') is not None and x['age'] < 180)
+    pl = ''
+    try:
+        pl = proto_line()
+    except Exception:
+        pass
+    return panel_page('Состояние', f'''<div class="card"><h3>Состояние</h3><table>{''.join(rows)}</table>
+<p>Сервер VPN: {srv}</p><p>Клиентов на связи: {on} из {len(wg_state()["peers"])}</p>
+<p class="muted">{h(pl)}</p><p class="muted">Версия {h(BOT_VERSION)} · {h(platform.node())}</p>
+{panel_form(sess, "/svc", {"act": "check"}, "Проверить VPN", "p")}</div>''', sess)
+
+
+def panel_servers(sess):
+    try:
+        lst = servers()
+        cur = api(f'/proxies/{SELECT_GROUP}')['now']
+    except Exception:
+        return panel_page('Серверы', '<div class="card bad">mihomo не отвечает</div>', sess)
+    rows = ''.join(
+        f'<tr><td>{"✅ " if p["name"] == cur else ""}{h(p["name"])}</td><td>{h(proxy_proto(p))}</td>'
+        f'<td>{h(fmt_delay(p))}</td><td>{panel_form(sess, "/servers", {"act": "sel", "name": p["name"]}, "Выбрать")}</td></tr>'
+        for p in lst)
+    return panel_page('Серверы', f'''<div class="card"><h3>Серверы</h3><p>Сейчас: {h(cur)}
+{panel_form(sess, "/servers", {"act": "auto"}, "Вернуть автовыбор", "p")}</p>
+<table><tr><th>Сервер</th><th>Протокол</th><th>Задержка</th><th></th></tr>{rows}</table></div>''', sess)
+
+
+def panel_clients(sess):
+    lv = peers_live()
+    rows = []
+    for pub, p in sorted(wg_state()['peers'].items(), key=lambda kv: kv[1]['name'].lower()):
+        ic, st = peer_status(p, lv.get(pub))
+        tag_ = tag(pub)
+        conf = (f'<a href="/clients/conf?t={tag_}">конфиг</a>' if p['enabled'] and not p.get('wg_off') else '')
+        rows.append(f'<tr><td>{ic} {h(p["name"])}</td><td>{h(p["ip"])}</td><td class="muted">{h(st)}</td>'
+                    f'<td>{conf}</td><td>{panel_form(sess, "/clients", {"act": "tog", "t": tag_}, "Выключить" if p["enabled"] else "Включить", "d" if p["enabled"] else "")}</td></tr>')
+    return panel_page('Клиенты', f'<div class="card"><h3>Клиенты</h3><table>{"".join(rows)}</table></div>', sess)
+
+
+def panel_subs(sess):
+    rows = ''.join(f'<tr><td>{h(sb["name"])}</td><td class="muted">{h(sb.get("type", ""))}</td>'
+                   f'<td>{panel_form(sess, "/subs", {"act": "upd", "id": sb["id"]}, "Обновить")}</td></tr>'
+                   for sb in subs())
+    return panel_page('Подписки', f'''<div class="card"><h3>Подписки</h3><table>{rows}</table></div>
+<div class="card"><h3>Добавить подписку</h3><form method="post" action="/subs">
+<input type="hidden" name="csrf" value="{h(sess["csrf"])}"><input type="hidden" name="act" value="add">
+<p>Название<br><input name="name" maxlength="40" required></p>
+<p>Ссылка https://… или ссылки vless:// anytls:// trojan:// hysteria2://<br><textarea name="text" rows="4" required></textarea></p>
+<button class="p">Добавить</button></form></div>''', sess)
+
+
+def panel_logs(sess, unit):
+    unit = unit if unit in ('vpnbot', 'mihomo') else 'vpnbot'
+    txt = run(['journalctl', '-u', unit, '-n', '150', '--no-pager', '-o', 'short-iso'], 15).stdout[-60000:]
+    links = ' · '.join(f'<a href="/logs?u={u}">{u}</a>' for u in ('vpnbot', 'mihomo'))
+    return panel_page('Журнал', f'<div class="card"><h3>Журнал {h(unit)}</h3><p>{links}</p><pre>{h(txt)}</pre></div>', sess)
+
+
+def panel_svc(sess):
+    return panel_page('Обслуживание', f'''<div class="card"><h3>Обслуживание</h3>
+<p>{panel_form(sess, "/svc", {"act": "check"}, "Проверить VPN", "p")}</p>
+<p>{panel_form(sess, "/svc", {"act": "mihomo"}, "Перезапустить mihomo (VPN прервётся на 5–10 с)")}</p>
+<p>{panel_form(sess, "/svc", {"act": "wg"}, "Перезапустить WireGuard (клиенты переподключатся)")}</p>
+<p>{panel_form(sess, "/svc", {"act": "bot"}, "Перезапустить бота (и панель)")}</p>
+<p>{panel_form(sess, "/svc", {"act": "rollback"}, "Откатить последнее обновление", "d")}</p>
+<p class="muted">Все действия записываются в журнал бота и приходят в Telegram.</p></div>''', sess)
+
+
+def panel_vpn_check():
+    try:
+        t0 = time.time()
+        with proxy_opener.open(urllib.request.Request(TEST_URL, headers={'User-Agent': CHROME_UA}), timeout=10) as r:
+            r.read()
+        return f'VPN работает: ответ через {int((time.time() - t0) * 1000)} мс.'
+    except Exception as e:
+        return f'VPN не отвечает: {str(e)[:120]}'
+
+
+def panel_action(sess, ip, path, f):
+    """Действие из формы → текст для страницы. Всё пишется в журнал и в Telegram."""
+    act = f.get('act', '')
+    who = f'веб-панель ({ip})'
+    if path == '/servers':
+        v = vpn()
+        if act == 'auto':
+            back_to_auto(v, f'{who}: автовыбор сервера')
+            return 'Включён автовыбор.'
+        if act == 'sel':
+            name = f.get('name', '')
+            if name not in {p['name'] for p in servers()}:
+                return 'Нет такого сервера.'
+            api(f'/proxies/{SELECT_GROUP}', 'PUT', {'name': name})
+            with lock:
+                v['manual'] = True
+                v['manual_since'] = time.time()
+                save_state()
+            last_manual[0] = time.time()
+            add_event(f'{who}: выбран сервер {name}')
+            return f'Выбран сервер {name}.'
+    if path == '/clients' and act == 'tog':
+        pub = peer_by_tag(f.get('t', ''))
+        if not pub:
+            return 'Клиент не найден.'
+        p = wg_state()['peers'][pub]
+        if not p['enabled'] and ((p.get('expires') and p['expires'] < time.time())
+                                 or (p.get('limit') and sum(peer_usage(p)['month']) >= p['limit'])):
+            return 'Срок или лимит клиента исчерпан — продлите их в боте.'
+        with lock:
+            p['enabled'] = not p['enabled']
+            p['off_reason'] = None
+            save_state()
+        errs = peers_apply()
+        add_event(f'{who}: клиент «{p["name"]}» ' + ('включён' if p['enabled'] else 'выключен'))
+        return (f'Клиент «{p["name"]}» ' + ('включён.' if p['enabled'] else 'выключен.')
+                + (' Применить не удалось: ' + '; '.join(errs) if errs else ''))
+    if path == '/subs':
+        if act == 'add':
+            name = re.sub(r'\s+', ' ', f.get('name', '')).strip()[:40]
+            if not name or any(s['name'].lower() == name.lower() for s in subs()):
+                return 'Нужно новое название подписки.'
+            pid, n = save_sub(None, name, f.get('text', ''), None)
+            add_event(f'{who}: добавлена подписка «{name}» ({n} серверов)')
+            return f'Подписка «{name}» добавлена: {n} серверов.'
+        if act == 'upd':
+            sb = sub_by_id(f.get('id', ''))
+            if not sb:
+                return 'Подписка не найдена.'
+            if sb.get('type') == 'http':
+                api(f'/providers/proxies/{sb["id"]}', 'PUT', timeout=60)
+            return f'Подписка «{sb["name"]}» обновлена.'
+    if path == '/svc':
+        if act == 'check':
+            return panel_vpn_check()
+        if act in ('mihomo', 'wg'):
+            unit = 'mihomo' if act == 'mihomo' else 'wg-quick@wg0'
+            r = run(['systemctl', 'restart', unit], 60)
+            add_event(f'{who}: перезапуск {unit}')
+            return f'{unit} перезапущен.' if r.returncode == 0 else f'Ошибка: {(r.stderr or "")[-200:]}'
+        if act == 'bot':
+            add_event(f'{who}: перезапуск бота')
+            threading.Timer(1.0, lambda: run(['systemctl', 'restart', 'vpnbot'], 60)).start()
+            return 'Бот перезапускается — обновите страницу через 15 секунд и войдите снова.'
+        if act == 'rollback':
+            if not os.path.exists(INSTALLER):
+                return 'Нет установщика — откатиться нечем.'
+            add_event(f'{who}: откат обновления')
+            run(['systemd-run', f'--unit=vpngw-rollback-{int(time.time())}', '--collect', '/bin/bash', INSTALLER,
+                 '--rollback', f'откат из веб-панели ({ip})'], 30)
+            return 'Откат запущен. Бот перезапустится на прежней версии.'
+    return 'Неизвестное действие.'
+
+
+class PanelHandler(http.server.BaseHTTPRequestHandler):
+    server_version = 'vpngw'
+    sys_version = ''
+    timeout = 20
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def _ip(self):
+        return self.client_address[0]
+
+    def _send(self, code, body=b'', ctype='text/html; charset=utf-8', extra=None):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        self.send_response(code)
+        hdr = {'Content-Type': ctype, 'Content-Length': str(len(body)), 'Cache-Control': 'no-store',
+               'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+               'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; "
+                                          "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+               'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin'}
+        hdr.update(extra or {})
+        for k, v in hdr.items():
+            if isinstance(v, list):
+                for x in v:
+                    self.send_header(k, x)
+            else:
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _redirect(self, to, cookie=None):
+        extra = {'Location': to}
+        if cookie is not None:
+            extra['Set-Cookie'] = cookie
+        self._send(303, b'', extra=extra)
+
+    def _cookie(self):
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(self.headers.get('Cookie', ''))
+        except http.cookies.CookieError:
+            return ''
+        m = c.get(PANEL_COOKIE)
+        return m.value if m else ''
+
+    def _guard(self):
+        """Общие проверки: адрес, Host, включена ли панель. → True, если можно продолжать."""
+        if not panel_ip_ok(self._ip()):
+            self._send(403, 'Forbidden', 'text/plain; charset=utf-8')
+            return False
+        if (self.headers.get('Host') or '').lower() not in panel_hosts():
+            self._send(421, 'Misdirected Request', 'text/plain; charset=utf-8')
+            return False
+        if not panel_ready():
+            self._send(503, 'Веб-панель выключена', 'text/plain; charset=utf-8')
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._guard():
+            return
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == '/s.css':
+            return self._send(200, PANEL_CSS, 'text/css; charset=utf-8')
+        sess = panel_sess(self._cookie(), self._ip())
+        if not sess:
+            if u.path != '/':
+                return self._redirect('/')
+            return self._send(200, self._login_page(''))
+        qs = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            if u.path == '/':
+                return self._send(200, panel_dash(sess))
+            if u.path == '/servers':
+                return self._send(200, panel_servers(sess))
+            if u.path == '/clients':
+                return self._send(200, panel_clients(sess))
+            if u.path == '/clients/conf':
+                pub = peer_by_tag(qs.get('t', ''))
+                if not pub:
+                    return self._send(404, panel_page('Нет', '<div class="card">Клиент не найден</div>', sess))
+                p = wg_state()['peers'][pub]
+                add_event(f'веб-панель ({self._ip()}): скачан конфиг «{p["name"]}»')
+                return self._send(200, wg_client_conf(pub), 'application/octet-stream',
+                                  {'Content-Disposition': f'attachment; filename="{peer_file_name(p)}.conf"'})
+            if u.path == '/subs':
+                return self._send(200, panel_subs(sess))
+            if u.path == '/logs':
+                return self._send(200, panel_logs(sess, qs.get('u', 'vpnbot')))
+            if u.path == '/svc':
+                return self._send(200, panel_svc(sess))
+        except Exception as e:
+            log('панель:', traceback.format_exc())
+            return self._send(500, panel_page('Ошибка', f'<div class="card bad">Ошибка: {h(str(e)[:300])}</div>', sess))
+        return self._send(404, panel_page('Нет', '<div class="card">Нет такой страницы</div>', sess))
+
+    def _login_page(self, msg):
+        need = panel_cfg().get('totp')
+        code = '<p>Код из приложения<br><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></p>' if need else ''
+        return panel_page('Вход', f'''<div class="card login"><h3>Вход в панель шлюза</h3>
+<form method="post" action="/login"><p>Пароль<br><input type="password" name="pw" autocomplete="current-password" required autofocus></p>
+{code}<button class="p">Войти</button></form></div>''', msg=msg)
+
+    def _form(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > PANEL_BODY_MAX:
+            return None
+        raw = self.rfile.read(n).decode('utf-8', 'replace') if n else ''
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+
+    def _same_origin(self):
+        """Origin/Referer, если браузер их прислал, должны указывать на саму панель (защита от CSRF)."""
+        for hname in ('Origin', 'Referer'):
+            v = self.headers.get(hname)
+            if v:
+                net = urllib.parse.urlsplit(v)
+                return net.scheme == 'https' and (net.netloc or '').lower() in panel_hosts()
+        return True
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        f = self._form()
+        if f is None:
+            return self._send(413, 'Too large', 'text/plain; charset=utf-8')
+        if not self._same_origin():
+            return self._send(403, 'Forbidden (origin)', 'text/plain; charset=utf-8')
+        ip = self._ip()
+        if path == '/login':
+            tok, err = panel_login(ip, self.headers.get('User-Agent', ''), f.get('pw', ''), f.get('code', ''))
+            if not tok:
+                return self._send(403, self._login_page(err))
+            return self._redirect('/', f'{PANEL_COOKIE}={tok}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={PANEL_MAX_AGE}')
+        sess = panel_sess(self._cookie(), ip)
+        if not sess:
+            return self._redirect('/')
+        if not hmac.compare_digest(f.get('csrf', '').encode(), sess['csrf'].encode()):   # bytes: не-ASCII не роняет
+            return self._send(403, 'Forbidden (csrf)', 'text/plain; charset=utf-8')
+        if path == '/logout':
+            panel_rt['sess'].pop(hashlib.sha256(self._cookie().encode()).hexdigest(), None)
+            return self._redirect('/', f'{PANEL_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0')
+        try:
+            msg = panel_action(sess, ip, path, f)
+        except Exception as e:
+            log('панель:', traceback.format_exc())
+            msg = f'Ошибка: {str(e)[:300]}'
+        page = {'/servers': panel_servers, '/clients': panel_clients, '/subs': panel_subs}.get(path)
+        body = page(sess) if page else (panel_svc(sess) if path == '/svc' else panel_dash(sess))
+        body = body.replace('<main>', f'<main><div class="msg">{h(msg)}</div>', 1)
+        return self._send(200, body)
+
+    do_HEAD = do_GET
+
+
+class PanelServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, addr, ctx):
+        super().__init__(addr, PanelHandler)
+        self.ctx = ctx
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        sock.settimeout(20)
+        if not panel_ip_ok(addr[0]):              # чужой адрес — даже TLS не начинаем
+            sock.close()
+            raise OSError('panel: адрес не из внутренней сети')
+        # рукопожатие TLS — уже в потоке запроса (finish_request), чтобы медленный клиент не держал приём
+        return self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+
+    def finish_request(self, request, client_address):
+        request.do_handshake()
+        super().finish_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        pass                                       # обрывы, сканеры, неверный TLS — не засоряем журнал
+
+
+def panel_ctx():
+    cert, key = panel_cert()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+def panel_stop_all():
+    for a, srv in list(panel_rt['srv'].items()):
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+        panel_rt['srv'].pop(a, None)
+
+
+def panel_sync():
+    """Запустить/остановить серверы панели по настройке и текущим внутренним адресам."""
+    c = panel_cfg()
+    if not panel_ready():
+        if panel_rt['srv']:
+            panel_stop_all()
+            panel_logout_all()
+        return
+    port = int(c.get('port') or PANEL_PORT_DEFAULT)
+    want = set(panel_binds())
+    for a in list(panel_rt['srv']):
+        if a not in want or panel_rt['srv'][a].server_address[1] != port:
+            srv = panel_rt['srv'].pop(a)
+            srv.shutdown()
+            srv.server_close()
+    ctx = None
+    for a in want - set(panel_rt['srv']):
+        try:
+            ctx = ctx or panel_ctx()
+            srv = PanelServer((a, port), ctx)
+        except OSError as e:
+            log(f'панель: не слушается {a}:{port}: {e}')
+            continue
+        panel_rt['srv'][a] = srv
+        threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 1}, daemon=True).start()
+    if panel_rt.get('ufw') != port:            # правила ufw — один раз на порт, не каждую минуту
+        panel_rt['ufw'] = port
+        ufw_allow(*[f'allow from {n} to any port {port} proto tcp' for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')])
+
+
+def panel_loop():
+    while True:
+        try:
+            panel_sync()
+            now = time.time()
+            for k, s in list(panel_rt['sess'].items()):
+                if now - s['last'] > PANEL_IDLE or now - s['ts'] > PANEL_MAX_AGE:
+                    panel_rt['sess'].pop(k, None)
+        except Exception:
+            log('panel_loop:', traceback.format_exc())
+        time.sleep(60)
+
+
+def scr_panel(uid, note=''):
+    c = panel_cfg()
+    lines = ['🌐 <b>Веб-панель</b>', '',
+             'Запасное управление шлюзом из браузера — когда Telegram недоступен. Открывается только из локальной '
+             'сети и через VPN шлюза, из интернета её не видно.', '']
+    if not c.get('pw'):
+        lines.append('🔑 Пароль: <b>не задан</b> — без него панель не включится.')
+    else:
+        lines.append('🔑 Пароль: задан' + (' · 🔐 второй фактор (код из приложения): ✅' if c.get('totp')
+                                          else ' · второй фактор: выключен (рекомендую включить)'))
+    lines.append('Состояние: ' + ('🟢 включена' if panel_ready() else '⚪ выключена'))
+    if panel_ready():
+        urls = panel_urls()
+        lines.append('Адреса: ' + (', '.join(f'<code>{h(u)}</code>' for u in urls) or 'нет внутренних адресов'))
+        fp = panel_fp()
+        if fp:
+            lines.append(f'Отпечаток сертификата (браузер предупредит о «небезопасном» сертификате — это свой, '
+                         f'сверьте отпечаток):\n<code>{h(fp)}</code>')
+        lines.append(f'Открытых сеансов: {len(panel_rt["sess"])}')
+        if panel_rt['all_lock'] > time.time():
+            lines.append(f'🚨 Вход закрыт после подбора пароля ещё {fmt_dur(panel_rt["all_lock"] - time.time())}')
+    lines += ['', '<i>Защита: HTTPS, пароль не короче 10 символов (хранится только хеш), блокировка после 5 '
+                  'неверных попыток, сообщение в Telegram о каждом входе, сеанс 30 минут без действий.</i>']
+    if note:
+        lines += ['', note]
+    kb = []
+    if c.get('pw'):
+        kb.append([btn('⏹ Выключить' if c.get('on') else '▶️ Включить', 'pnl:tog')])
+    kb.append([btn('🔑 Сменить пароль' if c.get('pw') else '🔑 Задать пароль', 'pnl:pw')])
+    kb.append([btn('🔐 Выключить второй фактор' if c.get('totp') else '🔐 Включить второй фактор', 'pnl:totp')])
+    row = [btn(f'🔢 Порт {c.get("port", PANEL_PORT_DEFAULT)}', 'pnl:port')]
+    if panel_rt['sess'] or panel_rt['all_lock'] > time.time():
+        row.append(btn('🚪 Завершить все сеансы', 'pnl:out'))
+    kb.append(row)
+    kb.append([btn('⬅️ Настройки', 'set')])
+    return '\n'.join(lines), kb
+
+
+def handle_pnl(uid, data, chat, mid):
+    act = data.split(':')[1] if ':' in data else ''
+    c = panel_cfg()
+    who = admin_name(uid)
+    if act == 'tog' and c.get('pw'):
+        with lock:
+            c['on'] = not c.get('on')
+            save_state()
+        try:
+            panel_sync()
+        except Exception as e:
+            return scr_panel(uid, f'🔴 {h(str(e))[:300]}')
+        add_event(f'{who}: веб-панель ' + ('включена' if c['on'] else 'выключена'))
+        return scr_panel(uid, '✅ Панель включена.' if c['on'] else '⏹ Панель выключена, все сеансы закрыты.')
+    if act == 'pw':
+        awaiting[uid] = ('pnl_pw', None)
+        return (f'🔑 <b>Пароль веб-панели</b>\n\nОтправьте новый пароль: не короче {PANEL_MIN_PW} символов, лучше '
+                'фраза из нескольких слов. Сообщение я сразу удалю из чата, хранится только хеш.\n\nОтмена: /cancel',
+                [[btn('✖️ Отмена', 'pnl')]])
+    if act == 'totp':
+        if c.get('totp'):
+            with lock:
+                c.pop('totp', None)
+                save_state()
+            add_event(f'{who}: веб-панель — второй фактор выключен')
+            return scr_panel(uid, '🔐 Второй фактор выключен.')
+        sec = totp_secret()
+        awaiting[uid] = ('pnl_totp', {'sec': sec})
+        uri = f'otpauth://totp/{q(GW_NAME)}:panel?secret={sec}&issuer={q(GW_NAME)}'
+        return ('🔐 <b>Второй фактор</b>\n\nДобавьте ключ в приложение-аутентификатор (Google Authenticator, '
+                'Яндекс Ключ, Aegis…) — вручную:\n<code>' + h(sec) + '</code>\nили ссылкой:\n<code>' + h(uri) + '</code>'
+                '\n\nЗатем отправьте 6-значный код из приложения — проверю и включу.\n\nОтмена: /cancel',
+                [[btn('✖️ Отмена', 'pnl')]])
+    if act == 'port':
+        awaiting[uid] = ('pnl_port', None)
+        return ('🔢 Отправьте номер порта панели (1025–65535).\n\nОтмена: /cancel', [[btn('✖️ Отмена', 'pnl')]])
+    if act == 'out':
+        n = panel_logout_all()
+        panel_rt['all_lock'] = 0
+        panel_rt['fails'].clear()
+        add_event(f'{who}: веб-панель — завершены все сеансы ({n})')
+        return scr_panel(uid, f'🚪 Завершено сеансов: {n}. Блокировки входа сняты.')
+    return scr_panel(uid)
+
+
+def panel_input(uid, chat, m, kind, ctx, text):
+    c = panel_cfg()
+    who = admin_name(uid)
+    if kind == 'pnl_pw':
+        tg('deleteMessage', chat_id=chat, message_id=m['message_id'])
+        bad = pw_problem(text)
+        if bad:
+            return send(chat, *scr_panel(uid, f'⚠️ Не подходит: {h(bad)}. Пароль не сохранён — нажмите «Задать пароль» ещё раз.'))
+        awaiting.pop(uid, None)
+        with lock:
+            c['pw'] = pw_hash(text)
+            save_state()
+        n = panel_logout_all()
+        add_event(f'{who}: задан пароль веб-панели')
+        return send(chat, *scr_panel(uid, '✅ Пароль сохранён (только хеш).' + (f' Закрыто сеансов: {n}.' if n else '')))
+    if kind == 'pnl_totp':
+        if not totp_check(ctx['sec'], text, use=False):
+            return send(chat, '⚠️ Код не подошёл. Проверьте время на телефоне и отправьте новый код, или /cancel.')
+        awaiting.pop(uid, None)
+        with lock:
+            c['totp'] = ctx['sec']
+            save_state()
+        add_event(f'{who}: веб-панель — включён второй фактор')
+        return send(chat, *scr_panel(uid, '✅ Второй фактор включён: при входе панель спросит код из приложения.'))
+    if kind == 'pnl_port':
+        if not text.strip().isdigit() or not 1025 <= int(text) <= 65535:
+            return send(chat, '⚠️ Нужно число от 1025 до 65535, или /cancel.')
+        port = int(text)
+        if port_busy(port) and port != c.get('port'):
+            return send(chat, f'⚠️ Порт {port} занят, выберите другой, или /cancel.')
+        awaiting.pop(uid, None)
+        with lock:
+            c['port'] = port
+            save_state()
+        try:
+            panel_sync()
+        except Exception as e:
+            log('panel port:', e)
+        add_event(f'{who}: порт веб-панели {port}')
+        return send(chat, *scr_panel(uid, f'✅ Порт панели: {port}.'))
+
+
+SCREENS = {'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
            'manage': scr_manage, 'notif': scr_notif, 'admins': scr_admins, 'log': scr_log,
            'set': scr_settings, 'em': scr_email, 'subs': scr_subs, 'srv': scr_srv,
            'srvthr': scr_srv_thr, 'vs': scr_vs, 'os': scr_os, 'bk': scr_bk, 'cl': scr_clean, 'wg': scr_wg, 'wgep': scr_wg_ep, 'wgstat': scr_wg_stat, 'swr': scr_sw_route, 'swl': scr_sw_list, 'diag': scr_diag, 'swe': scr_sw_exc, 'svs': scr_svc, 'sw': scr_sw, 'sws': scr_sw_srv, 'swp': scr_sw_prio,
            'swi': lambda uid: scr_sw_choice(uid, 'i'), 'swt': lambda uid: scr_sw_choice(uid, 't')}
 # клиентами WireGuard управляют все админы; общие настройки шлюза — только владелец
 OWNER_ONLY = ('blk:w', 'blk:e', 'prt', 'wgmm', 'svm:t', 'svm:storm', 'zt:', 'diag:set:', 'diag:auto', 'vs', 'os', 'bk', 'svc:', 'svcs:', 'admins', 'em', 'adm:', 'wgep',
-              'upd:', 'subs', 'sub:', 'srvthr', 'srvt:', 'srvclean')
+              'upd:', 'subs', 'sub:', 'srvthr', 'srvt:', 'srvclean', 'pnl')
 
 # ---------------- живые экраны: открытый экран (кроме главного меню) обновляется раз в 3 секунды ----------------
 LIVE_PERIOD = 3
@@ -12332,6 +13397,8 @@ def handle_callback(cq):
             text, kb = handle_os(uid, data, chat, mid)
         elif data.startswith('blk:'):
             text, kb = handle_blk(uid, data, chat, mid)
+        elif data.startswith('pnl:'):
+            text, kb = handle_pnl(uid, data, chat, mid)
         elif data.startswith('svm:'):
             text, kb = handle_svm(uid, data, chat, mid)
         elif data.startswith('prt:'):
@@ -12764,6 +13831,9 @@ def handle_admin_message(m, uid, chat, text):
         return
     elif kind in ('add_email', 'smtp_host', 'smtp_user', 'smtp_pass', 'mail_name') and not cmd and is_owner(uid):
         handle_email_input(uid, chat, m, kind, wdata, text)
+        return
+    elif kind in ('pnl_pw', 'pnl_totp', 'pnl_port') and not cmd and is_owner(uid):
+        panel_input(uid, chat, m, kind, wdata, text)
         return
     elif kind in ('gw_mv_host', 'gw_mv_auth') and not cmd and is_owner(uid):
         mv_input(uid, chat, m, kind, wdata, text)
@@ -14546,7 +15616,9 @@ def peers_tick(live):
             for src, key in ((live.get(pub), 'last'), (alive.get(pub), 'last_awg')):
                 if key == 'last_awg' and not p.get('awg'):
                     continue
-                raw = [src['tx'], src['rx']] if src else [0, 0]       # tx шлюза = скачал клиент
+                if not src:
+                    continue          # статистики нет (опрос не удался, клиент выключен) — прежние показания храним
+                raw = [src['tx'], src['rx']]                           # tx шлюза = скачал клиент
                 last = p.get(key) or [0, 0]
                 for i in (0, 1):
                     d[i] += raw[i] - last[i] if raw[i] >= last[i] else raw[i]
@@ -14590,17 +15662,24 @@ def peers_tick(live):
                     changed_wg = True
                     msgs.append(f'🟢 <b>{name}</b>: новый месяц, лимит обнулён — клиент снова включён.')
         save_state()
-    if changed_wg:
+    if changed_wg or (apply_rt['pending'] and time.time() - apply_rt['try'] > 300):
         peers_apply()
     for m in msgs:
         add_event(plain(m).split('\n')[0])
         notify('billing', m)
 
 
+# pending=True при запуске: первая же проверка клиентов сверяет WireGuard, AmneziaWG и VLESS с базой — так
+# подхватываются и правки из консоли vpngw (она меняет базу, пока бот остановлен)
+apply_rt = {'pending': True, 'since': 0, 'told': 0, 'try': 0}
+
+
 def peers_apply(vl=True):
     """Клиенты изменились (включили, выключили, удалили): обновить все протоколы. Сбой одного не мешает другим."""
     errs = []
-    for name, fn, need in (('WireGuard', wg_write, True), ('AmneziaWG', awg_write, awg_on()),
+    apply_rt['try'] = time.time()
+    # AmneziaWG без установленной программы (после переезда) чинит awg_heal — здесь не дёргаем
+    for name, fn, need in (('WireGuard', wg_write, True), ('AmneziaWG', awg_write, awg_on() and shutil.which('awg')),
                            ('VLESS', vless_reload, vl and vless_on())):
         if not need:
             continue
@@ -14609,6 +15688,18 @@ def peers_apply(vl=True):
         except Exception as e:
             log(f'{name}:', e)
             errs.append(f'{name}: {e}')
+    # не применилось — клиент мог остаться с доступом (или без него): повторяем раз в 5 минут из peers_tick
+    if errs:
+        if not apply_rt['pending']:
+            apply_rt.update(pending=True, since=time.time())
+        if time.time() - apply_rt['told'] > 6 * 3600:
+            apply_rt['told'] = time.time()
+            notify('actions', '⚠️ <b>Изменения клиентов не применились</b>\n' + h('\n'.join(errs))[:600]
+                   + '\n\nВключение/выключение/удаление клиентов может не действовать. Повторяю раз в 5 минут.')
+    elif apply_rt['pending']:
+        if apply_rt['told']:
+            notify('actions', f'✅ Изменения клиентов применились (не получалось {fmt_dur(time.time() - apply_rt["since"])}).')
+        apply_rt.update(pending=False, told=0)
     return errs
 
 
@@ -17683,6 +18774,7 @@ def main():
     threading.Thread(target=block_loop, daemon=True).start()
     threading.Thread(target=node_bk_loop, daemon=True).start()
     threading.Thread(target=awg_heal_loop, daemon=True).start()
+    threading.Thread(target=panel_loop, daemon=True).start()
     wd_setup()
     threading.Thread(target=fmt_autoapply, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
