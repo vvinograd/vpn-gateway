@@ -614,10 +614,9 @@ def cmd_top():
                 f = ln.split()
                 if len(f) == 2 and f[1] != '0' and time.time() - int(f[1]) < 180:
                     peers += 1
-            load = open('/proc/loadavg').read().split()[:3]
             print('\033[2J\033[H', end='')
             print(f'VPN-шлюз · {time.strftime("%H:%M:%S")} · Ctrl+C — выход\n')
-            print(f'Процессор  {spark(hist["cpu"], 100):<40} {cpu:5.1f}%   нагрузка {" ".join(load)}')
+            print(f'Процессор  {spark(hist["cpu"], 100):<40} {cpu:5.1f}%')
             print(f'Память     {used} / {mem.get("MemTotal", 0)} МБ ({100 * used // max(mem.get("MemTotal", 1), 1)}%)')
             top_net = max(hist['rx'] + hist['tx'] + [1])
             print(f'Сеть ↓     {spark(hist["rx"], top_net):<40} {rx:6.1f} Мбит/с  ({iface})')

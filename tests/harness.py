@@ -83,6 +83,13 @@ def fake_run(cmd, timeout=30, inp=None):
                     return R(1, '', 'Unable to access interface')
                 return R(0, FAKE['awg_dump'] or f'AWGSRVPRIV=\tAWGSRVPUB=\t{c and 51821}\toff\n')
             return R(0, FAKE['wg_dump'] or wg_dump_default())
+        if c[1:2] == ['show'] and c[-1] == 'allowed-ips':          # что «на самом деле» пущено на сервер
+            if FAKE.get('allowed') is not None:
+                return R(0, FAKE['allowed'].get(c[2], ''))
+            ps = B.wg_state()['peers'].items()
+            return R(0, ''.join(f'{k}\t{p["ip"]}/32\n' for k, p in ps if p['enabled'] and not p.get('wg_off'))
+                     if c[0] == 'wg' else
+                     ''.join(f'{p["awg"]["pub"]}\t{B.awg_ip(p)}/32\n' for k, p in ps if p.get('awg') and p['enabled']))
         if c[1:2] == ['show'] and c[-1] == 'public-key':
             return R(0, 'AWGSRVPUB=\n' if c[0] == 'awg' else 'SRVPUB=\n')
         return R(0)

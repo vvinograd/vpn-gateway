@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.11.1'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.12'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
@@ -56,7 +56,7 @@ GEO_URL = 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/lates
 RU_DNS = ['77.88.8.8', '77.88.8.1']
 GB = 1 << 30
 SUB_REMIND = (1, 2, 3)            # за сколько дней напоминать об окончании подписки
-SRV_DEFAULTS = {'disk': 90, 'ram': 90, 'load': 2.0}
+SRV_DEFAULTS = {'disk': 90, 'ram': 90, 'cpu': 90}
 # сервисы, которые можно отправить через выбранную подписку (категории баз runetfreedom/v2fly)
 SERVICES = {
     'google': ('Google: поиск, аккаунт, Gemini, Gmail', ['GEOSITE,google', 'GEOSITE,google-gemini',
@@ -161,7 +161,7 @@ NOTIFY_KINDS = [
     ('dead', '🔴 Недоступность VPN'),
     ('tunnel', '🔌 Связь с MikroTik и пирами'),
     ('billing', '📅 Подписка, сроки и лимиты клиентов'),
-    ('server', '🖥 Состояние сервера (диск, память, нагрузка)'),
+    ('server', '🖥 Состояние сервера (диск, память, процессор)'),
     ('actions', '👤 Действия админов, запуск, обновления'),
     ('backup', '💾 Резервные копии'),
     ('zapret', '🚀 zapret: сервисы напрямую и их переход на VPN'),
@@ -447,7 +447,7 @@ def tg_watch(ok):
             add_event(f'Связь с Telegram восстановлена (не было {dur})')
             notify('dead', f'🟢 <b>Связь с Telegram восстановлена</b>\nНе было {dur}, '
                            f'с {time.strftime("%H:%M", time.localtime(since))}.' +
-                   ('\nВо время сбоя отправлено письмо на почту.' if mailed else ''))
+                   ('\nВо время сбоя отправлено письмо на почту.' if mailed else ''), auto=not mailed)
 
 
 def mail_safe(subject, body):
@@ -649,8 +649,28 @@ def edit(chat, mid, text, kb=None):
 IMPORTANT = ('dead', 'tunnel', 'server', 'billing')
 
 
-def notify(kind, text, exclude=None, keep=None):
-    """keep=True — важное: висит, пока не нажмут «✔️ Понятно». Иначе удаляется по таймеру админа."""
+QUIET_KEEP = 60
+
+
+def quiet_on():
+    return state.get('quiet', True)
+
+
+def quiet_log(text):
+    """Бот справился сам — не беспокоим, но записываем: 🔔 Уведомления → «🤫 Что починил сам»."""
+    with lock:
+        q_ = state.setdefault('quiet_log', [])
+        q_.append([time.time(), plain(text).strip()[:400]])
+        del q_[:-QUIET_KEEP]
+        save_state()
+
+
+def notify(kind, text, exclude=None, keep=None, auto=False):
+    """keep=True — важное: висит, пока не нажмут «✔️ Понятно». Иначе удаляется по таймеру админа.
+    auto=True — бот уже справился сам, от человека ничего не нужно: в тихом режиме только запись в журнал."""
+    if auto and quiet_on():
+        quiet_log(text)
+        return 0
     if keep is None:
         keep = kind in IMPORTANT and not text.startswith('🟢')
     text = keep_doc(gw_prefix(text), text)
@@ -1452,7 +1472,7 @@ def zt_report(results):
             nxt = zt()['svc'][k].get('next')
             lines.append(f'🔒 {h(title)} — через VPN, обход не найден'
                          + (f' (новая попытка {time.strftime("%d.%m %H:%M", time.localtime(nxt))})' if nxt else ''))
-    notify('zapret', '🚀 <b>zapret: результат подбора</b>\n\n' + '\n'.join(lines))
+    notify('zapret', '🚀 <b>zapret: результат подбора</b>\n\n' + '\n'.join(lines), auto=True)
 
 
 def zt_tick():
@@ -1492,7 +1512,7 @@ def zt_tick():
                 title = ZT_SERVICES[k][0]
                 add_event(f'zapret: {title} перестал открываться напрямую — временно через VPN, ищу новый способ')
                 notify('zapret', f'🔁 <b>{h(title)}: zapret перестал справляться</b>\n\nВременно идёт через VPN — '
-                                 'пользователи этого не заметят. Подбираю новый способ обхода, это несколько минут.')
+                                 'пользователи этого не заметят. Подбираю новый способ обхода, это несколько минут.', auto=True)
                 todo.append(k)
     if todo:
         zt_kick(todo)
@@ -1767,6 +1787,136 @@ def stab_loss(name):
     return (sum(1 for x in w if not x) / len(w)) if w else 0.0
 
 
+# ---------------- оценка устойчивости серверов ----------------
+# Копим замеры автовыбора за сутки: сколько проверок сервер провалил и сколько раз «падал». По ним бот сам решает,
+# кто важнее (VLESS, AnyTLS или другой сервер), когда можно вернуться на упавший и не пора ли предложить AnyTLS.
+SRVQ_MIN = 15                      # меньше замеров — рано судить
+SRVQ_HOURS = 24
+FLAP_WIN, FLAP_MAX = 2 * 3600, 8   # столько автоматических переключений за 2 часа — серверы нестабильны
+srvq_rt = {'saved': 0}
+
+
+def srvq_tick(lst=None, now=None):
+    now = now or time.time()
+    lst = servers() if lst is None else lst
+    qd = state.setdefault('srvq', {})
+    alive = any(delay_of(p) for p in lst)       # молчат все сразу — это интернет шлюза, серверы ни при чём
+    with lock:                                 # state в это время может сохранять другой поток
+        hour = int(now // 3600)
+        for p in lst:
+            r = qd.setdefault(p['name'], {'last': '', 'h': {}, 'falls': [], 'ok': True, 'bad_ts': 0})
+            r['seen'] = now
+            for x in p.get('history') or []:
+                t = str(x.get('time') or '')
+                if not t or t <= r['last']:
+                    continue
+                r['last'] = t
+                if not alive:
+                    continue
+                d = int(x.get('delay') or 0)
+                b = r['h'].setdefault(str(hour), [0, 0, 0])
+                b[0] += 1
+                b[2] += d
+                if not d:
+                    b[1] += 1
+                    r['bad_ts'] = now
+                    if r['ok']:
+                        r['falls'].append(now)
+                r['ok'] = bool(d)
+            r['h'] = {k: b for k, b in r['h'].items() if hour - int(k) < SRVQ_HOURS}
+            r['falls'] = [t for t in r['falls'] if now - t < 86400][-50:]
+        for n in [n for n, r in qd.items() if now - r.get('seen', 0) > 86400]:
+            qd.pop(n)
+
+
+def srv_stat(name):
+    """{'n': проверок за сутки, 'fail': провалов, 'loss': доля, 'ms': средняя задержка, 'falls': падений}"""
+    r = (state.get('srvq') or {}).get(name) or {}
+    n = sum(b[0] for b in (r.get('h') or {}).values())
+    f = sum(b[1] for b in (r.get('h') or {}).values())
+    ms = sum(b[2] for b in (r.get('h') or {}).values())
+    return {'n': n, 'fail': f, 'loss': f / n if n else 0.0, 'ms': ms / (n - f) if n > f else 0,
+            'falls': len(r.get('falls') or []), 'bad_ts': r.get('bad_ts', 0)}
+
+
+def srv_tier(name):
+    """0 — устойчивый (или ещё мало данных), 1 — бывают провалы, 2 — ненадёжный."""
+    q_ = srv_stat(name)
+    if q_['n'] < SRVQ_MIN or q_['loss'] < 0.03:
+        return 0
+    return 1 if q_['loss'] < 0.10 else 2
+
+
+def srv_ready(name, now=None):
+    """Можно ли возвращаться на сервер: после 1-го падения за сутки — 10 минут без провалов, после 2-го — 20,
+    потом 40… до 3 часов. Так сервер, который то работает, то нет, не дёргает всех туда-обратно."""
+    q_ = srv_stat(name)
+    if not q_['falls']:
+        return True
+    return (now or time.time()) - q_['bad_ts'] >= min(600 * 2 ** (q_['falls'] - 1), 3 * 3600)
+
+
+def srv_quality(name):
+    q_ = srv_stat(name)
+    if q_['n'] < SRVQ_MIN:
+        return 'данных пока мало'
+    return f'{"🟢🟡🔴"[srv_tier(name)]} {100 * (1 - q_["loss"]):.0f}% проверок, {q_["ms"]:.0f} мс'
+
+
+def flap_hit(now=None):
+    """Каждое переключение по отдельности — молча, но если их слишком много, один раз в сутки пишем сводку."""
+    now = now or time.time()
+    with lock:
+        f = [t for t in state.get('flaps') or [] if now - t < FLAP_WIN] + [now]
+        state['flaps'] = f
+        save_state()
+    if len(f) < FLAP_MAX or now - state.get('flap_told', 0) < 86400:
+        return
+    with lock:
+        state['flap_told'] = now
+        save_state()
+    try:
+        names = sorted((p['name'] for p in servers()), key=lambda n: (srv_tier(n), -srv_stat(n)['n']))[:8]
+    except Exception:
+        names = []
+    add_event(f'Серверы нестабильны: {len(f)} переключений за 2 часа')
+    notify('switch', f'⚠️ <b>Серверы нестабильны: {len(f)} переключений за 2 часа</b>\n\nЯ переключаюсь сам, но '
+                     'клиенты могут замечать обрывы. За сутки:\n'
+                     + '\n'.join(f'• {h(n)}: {srv_quality(n)}' for n in names)
+                     + '\n\nЕсли надёжных серверов нет, нужен ещё один сервер или другой протокол. '
+                       'Следующая такая сводка — не раньше чем через сутки.', keep=True)
+
+
+AT_OFFER_EVERY = 14 * 86400
+
+
+def at_offer_tick(now=None):
+    """Свой сервер с VLESS часто не отвечает, а AnyTLS на нём нет — предложить поставить."""
+    now = now or time.time()
+    for vid, x in list(vps_all().items()):
+        if not x.get('vless') or x.get('anytls') or x.get('at_no') or now - x.get('at_ask', 0) < AT_OFFER_EVERY \
+                or not sub_by_id(x.get('sub') or ''):
+            continue
+        names = [p['name'] for p in servers() if p.get('_prov') == x['sub'] and proxy_proto(p) == 'VLESS']
+        bad = [(n, srv_stat(n)) for n in names]
+        bad = [(n, q_) for n, q_ in bad if q_['n'] >= 30 and q_['loss'] >= 0.05 and q_['falls'] >= 3]
+        if not bad:
+            continue
+        n, q_ = max(bad, key=lambda y: y[1]['loss'])
+        with lock:
+            x['at_ask'] = now
+            save_state()
+        text = (f'🛟 <b>{h(n)}: VLESS работает с перебоями</b>\n\nЗа сутки не прошло {q_["fail"]} из {q_["n"]} проверок, '
+                f'падений: {q_["falls"]}. На этом сервере можно поставить рядом второй протокол, AnyTLS: если режут '
+                'именно VLESS, он будет работать ровнее. Если дело в самом сервере, не поможет.\n\nСтавится 1–2 минуты, '
+                'VLESS не трогаю. Дальше сам сравню их и буду держать впереди тот, что устойчивее.')
+        text = gw_prefix(text)
+        if raw_send(OWNER, text, [[btn('🛟 Поставить AnyTLS', f'vs:at:{vid}')],
+                                  [btn('🙅 Не предлагать', f'vs:atno:{vid}'), btn('✔️ Позже', 'ok')]], ttl_kind='keep'):
+            add_event(f'{n}: VLESS с перебоями — предложил AnyTLS')
+        return
+
+
 def svc_candidates(v, cur, n=8):
     """Кого пробовать вместо cur. Не просто самые быстрые: если сбой у целого протокола или поставщика,
     шесть быстрейших могут оказаться все с той же бедой. Поэтому сначала — лучший сервер каждого ДРУГОГО
@@ -1774,7 +1924,7 @@ def svc_candidates(v, cur, n=8):
     allp = servers()
     lst = [p for p in allp if p['name'] != cur and p.get('alive', True) and delay_of(p)
            and p['name'] not in v['excluded'] and not svc_is_bad(p['name'])]
-    lst.sort(key=delay_of)
+    lst.sort(key=lambda p: (srv_tier(p['name']), delay_of(p)))
     me = next((p for p in allp if p['name'] == cur), {})
     my_proto, my_prov = proxy_proto(me), me.get('_prov')
     out, seen_proto, seen_prov = [], {my_proto}, {my_prov}
@@ -1837,12 +1987,13 @@ def proto_tick(now=None):
                     txt = (f'🔴 <b>Массовый отказ {h(k)}</b>: доступны {alive} из {total} серверов, других протоколов нет.\n\n'
                            'Поставьте запасной протокол: 🛰 Свои серверы → сервер → 🛟 Запасной протокол AnyTLS.')
                 add_event(f'Массовый отказ {k}: {alive}/{total}')
-                notify('dead', txt)
+                r['loud'] = not alt
+                notify('dead', txt, auto=bool(alt))
         elif alive >= total * 0.5:
             if r['told']:
                 add_event(f'{k} снова работает: {alive}/{total}')
                 notify('dead', f'✅ <b>{h(k)} снова работает</b>: доступны {alive} из {total} серверов '
-                               f'(отказ длился {fmt_dur(now - r["down"])}).')
+                               f'(отказ длился {fmt_dur(now - r["down"])}).', auto=not r.get('loud'))
             r.update(down=0, told=False)
 
 
@@ -1851,7 +2002,8 @@ def svc_preferred(v):
     if v['mode'] == 'priority':
         lst = servers()
         ok = {p['name'] for p in lst if p.get('alive', True) and p.get('history') and delay_of(p)}
-        return next((n for n in prio_order(v, lst) if n in ok), None)
+        live = [n for n in prio_rank(v, lst) if n in ok]
+        return next((n for n in live if not svc_is_bad(n) and srv_ready(n)), None)
     try:
         return api(f'/proxies/{AUTO_GROUP}')['now']
     except Exception:
@@ -1891,6 +2043,13 @@ def degrade(v, mode, cur, why, svc=None):
     target = next((n for n in svc_candidates(v, cur) if all_ok(n)), None)
     if not target:
         svc_bad.pop(cur, None)        # другие не лучше — значит, дело не в этом сервере
+        t = time.time()
+        first = svc_state.get('none_first', 0)
+        if quiet_on() and t - first > 1800:
+            svc_state['none_first'] = t      # одна неудачная проверка — ещё не беда: пишем, если повторится
+            svc_state['last_svc'] = t - SVC_EVERY + 60
+            quiet_log(f'Сервер {cur} {why}, другие проверенные не лучше — перепроверяю')
+            return None
         if time.time() - svc_state['alert_none'] > 3600:
             svc_state['alert_none'] = time.time()
             add_event(f'Сервер {cur} {why}, и другого рабочего сервера нет')
@@ -1914,7 +2073,8 @@ def degrade(v, mode, cur, why, svc=None):
     notify('switch', f'⚠️ <b>Сервер {h(cur)} {h(why)}</b>\n\nПереключился на <b>{h(target)}</b> — через него всё '
                      'работает.' + (' Ручной выбор снят, потому что сервер перестал нормально работать.'
                                      if was_manual else '')
-                     + ' Когда автовыбор снова найдёт рабочий сервер, вернусь на него сам.')
+                     + ' Когда автовыбор снова найдёт рабочий сервер, вернусь на него сам.', auto=True)
+    flap_hit()
     return target
 
 
@@ -1934,10 +2094,13 @@ def pin_tick(v, mode, cur):
     pref = svc_preferred(v)
     if not pref or svc_is_bad(pref):
         return
+    if pref != cur and not srv_ready(pref):
+        return                        # недавно падал — пусть сначала поработает без провалов
     if pref == cur or all_ok(pref, 2):
         back_to_auto(v, f'Автовыбор снова предлагает исправный сервер {pref} — закрепление снято')
         if pref != cur:
-            notify('switch', f'🟢 <b>Вернулся автовыбор</b>\n\nСервер <b>{h(pref)}</b> снова проходит все проверки.')
+            notify('switch', f'🟢 <b>Вернулся автовыбор</b>\n\nСервер <b>{h(pref)}</b> снова проходит все проверки.',
+                   auto=True)
 
 
 def manual_tick(v, mode, cur):
@@ -2007,6 +2170,14 @@ def health_tick():
                 degrade(v, mode, cur, 'не пускает в ' + ', '.join(fails), fails)
             else:
                 svc_bad.pop(cur, None)
+                svc_state['none_first'] = 0
+        if mode == 'auto' and srv_tier(cur) == 2 and now - svc_state.get('rank_ts', 0) > 3600:
+            # «быстрый» автовыбор смотрит только на задержку: если его выбор за сутки ненадёжен, а рядом есть
+            # устойчивый сервер (например AnyTLS вместо VLESS) — держимся устойчивого
+            svc_state['rank_ts'] = now
+            if v.get('auto_rank', True) and any(srv_tier(p['name']) == 0 and srv_stat(p['name'])['n'] >= SRVQ_MIN
+                                                and delay_of(p) and p['name'] not in v['excluded'] for p in servers()):
+                degrade(v, mode, cur, f'не проходит {round(srv_stat(cur)["loss"] * 100)}% проверок за сутки')
     finally:
         svc_state['busy'] = False
 
@@ -2109,7 +2280,7 @@ def tunq_tick():
             if n >= 3 else '')
     else:
         text += f'Перезапустить не удалось: <code>{h((err or "")[-200:])}</code>'
-    notify('dead', text)
+    notify('dead', text, auto=ok and not (to_gvisor and err) and n <= 3)
 
 
 def mihomo_version():
@@ -2266,6 +2437,7 @@ def scr_diag(uid, note=''):
     if bad:
         kb.append([btn('🧹 Забыть плохие серверы', 'diag:forget')])
     kb.append([btn('🩺 Что случалось', 'inc'), btn('🧪 Проверить всё', 'inc:now')])
+    kb.append([btn('🎓 Самоэкзамен: проверить как клиент', 'exm')])
     kb.append([btn('📡 Монитор сервисов и шторм', 'svm'), btn('🚧 Сторож блокировок', 'blk')])
     kb.append([btn('🔄 Обновить', 'diag'), btn('⬅️ Управление', 'manage')])
     return '\n'.join(lines), kb
@@ -2354,7 +2526,8 @@ def fallback_to_auto(dead):
         inc_ev(f'выбранный вручную {dead} не отвечает — включён {how}: {now}')
         return
     notify('switch', f'⚠️ <b>Выбранный сервер не отвечает</b>\n\n{h(dead)} → <b>{h(now)}</b>\n'
-                     f'Включён {how}. Вернуть сервер можно в «🌍 Серверы».')
+                     f'Включён {how}. Вернуть сервер можно в «🌍 Серверы».', auto=True)
+    flap_hit()
 
 
 MODE_RU = {'auto': 'авто', 'priority': 'по приоритету', 'manual': 'вручную'}
@@ -2706,23 +2879,45 @@ def prio_order(v, lst):
     return [n for n in v['priority'] if n in names] + [n for n in names if n not in v['priority']]
 
 
+def prio_rank(v, lst):
+    """Рабочий порядок: ваш порядок, но ненадёжные серверы — ниже устойчивых, а из двух протоколов одного
+    сервера вперёд идёт заметно более быстрый."""
+    order = prio_order(v, lst)
+    if not v.get('auto_rank', True):
+        return order
+    order.sort(key=srv_tier)                    # сортировка устойчивая: внутри уровня порядок ваш
+    info = {p['name']: p for p in lst}
+    for i in range(len(order)):
+        for j in range(i + 1, len(order)):
+            a, b = order[i], order[j]
+            sa, sb = srv_stat(a), srv_stat(b)
+            if info[a].get('_prov') == info[b].get('_prov') and proxy_proto(info[a]) != proxy_proto(info[b]) \
+                    and srv_tier(a) == srv_tier(b) and min(sa['n'], sb['n']) >= SRVQ_MIN and sb['ms'] \
+                    and sb['ms'] < 0.75 * sa['ms']:
+                order[i], order[j] = b, a
+    return order
+
+
 def prio_tick(force=False):
     v = state.get('vpn')
     if not v or v['mode'] != 'priority' or v['manual']:
         return
     lst = servers()
-    order = prio_order(v, lst)
+    order = prio_rank(v, lst)
     ok = {p['name']: bool(p.get('alive', True) and p.get('history') and delay_of(p)) for p in lst}
     for n in order:
         prio_streak[n] = prio_streak.get(n, 0) + 1 if ok.get(n) else 0
-    target = next((n for n in order if ok.get(n)), None)
+    live = [n for n in order if ok.get(n)]
+    # сервер, который сами недавно забраковали (не пускает в Telegram, теряет соединения), — только если других нет
+    target = next((n for n in live if not svc_is_bad(n)), live[0] if live else None)
     sel = api(f'/proxies/{SELECT_GROUP}')['now']
     if target is None or sel == target:
         return
-    cur_ok = sel in order and ok.get(sel, False)
-    if (cur_ok and not force and order.index(target) < order.index(sel)
-            and prio_streak.get(target, 0) < 2):
+    cur_ok = sel in order and ok.get(sel, False) and not svc_is_bad(sel)
+    if cur_ok and not force and (prio_streak.get(target, 0) < 2 or not srv_ready(target)):
         return      # сервер выше по списку вернулся — ждём, пока он стабильно поработает
+    if not force and sel in order and not ok.get(sel) and svc_probe(sel, STAB_URL, 2):
+        return      # одна проверка сорвалась, но сервер отвечает — не дёргаемся
     api(f'/proxies/{SELECT_GROUP}', 'PUT', {'name': target})
 
 
@@ -2916,7 +3111,7 @@ def route_tick():
             notes.append('Сеть за вторым портом на время сбоя шла напрямую.')
         text = f'🛠 <b>Восстановлена маршрутизация VPN</b>\n\nПропало: {lost}.' + \
                ('\n' + '\n'.join(notes) if notes else '')
-    notify('dead', text)
+    notify('dead', text, auto=not errs)
 
 
 # ---------------- WireGuard ----------------
@@ -3658,7 +3853,7 @@ def awg_heal(force=False):
     else:
         msg = (f'🔴 <b>AmneziaWG не удалось починить</b> ({h(was)}): {h(locals().get("err") or "интерфейс не поднялся")[:300]}\n'
                'WireGuard и VLESS работают. Следующая попытка — через 6 часов, или 🧩 Протоколы → 🔧 Починить.')
-    notify('actions', msg)
+    notify('actions', msg, auto=ok and not force)
     return msg
 
 
@@ -3757,15 +3952,19 @@ def vless_port_ext():
     return str(v.get('ext_port') or v.get('port'))
 
 
-def vless_link(pub, via=None):
-    p = wg_state()['peers'][pub]
+def vless_url(uuid_, host, port):
     v = vless_cfg()
-    host = wg_endpoint(via).rsplit(':', 1)[0]
-    ep_mark(p, 'vless', host)
     qs = urllib.parse.urlencode({'encryption': 'none', 'flow': 'xtls-rprx-vision', 'security': 'reality',
                                  'sni': vless_sni(), 'fp': 'chrome', 'pbk': v['pub'],
                                  'sid': v['sid'], 'type': 'tcp'})
-    return f'vless://{p["vless"]["uuid"]}@{host}:{vless_port_ext()}?{qs}#' + q(f'{GW_NAME} {p["name"]}'[:60])
+    return f'vless://{uuid_}@{host}:{port}?{qs}'
+
+
+def vless_link(pub, via=None):
+    p = wg_state()['peers'][pub]
+    host = wg_endpoint(via).rsplit(':', 1)[0]
+    ep_mark(p, 'vless', host)
+    return vless_url(p['vless']['uuid'], host, vless_port_ext()) + '#' + q(f'{GW_NAME} {p["name"]}'[:60])
 
 
 @with_mihomo_lock
@@ -4451,9 +4650,30 @@ def scr_notif(uid):
     n = state['admins'][str(uid)]['notify']
     text = ('🔔 <b>Уведомления</b>\n\nЧто присылать вам в Telegram. '
             'Нажмите, чтобы включить или выключить:')
+    if quiet_on():
+        text += ('\n\n🤫 <b>Тихий режим включён.</b> Если бот починил всё сам (сменил сервер, перезапустил службу, '
+                 'VPN лежал меньше 3 минут), сообщения не будет. Приходит только то, где нужны вы или где клиенты '
+                 'это заметили.')
+    else:
+        text += '\n\n🔊 Тихий режим выключен: бот пишет обо всём, в том числе о том, что починил сам.'
     kb = [[btn(('✅ ' if n.get(k, True) else '⬜ ') + label, f'nt:{k}')] for k, label in NOTIFY_KINDS]
+    if is_owner(uid):
+        kb.insert(0, [btn(('✅' if quiet_on() else '⬜') + ' 🤫 Тихий режим: только важное', 'ntq')])
+    kb.append([btn('🤫 Что починил сам', 'ntl')])
     kb.append([btn('🏠 Меню', 'menu')])
     return text, kb
+
+
+def scr_quiet(uid, note=''):
+    lst = (state.get('quiet_log') or [])[::-1]
+    day = sum(1 for t, _ in lst if time.time() - t < 86400)
+    lines = ['🤫 <b>Что бот починил сам</b>', '', f'За сутки: {day}. Сообщений об этом не было.', '']
+    for t, x in lst[:12]:
+        one = re.sub(r'\s*\n+\s*', ' · ', x)
+        lines.append(f'<code>{time.strftime("%d.%m %H:%M", time.localtime(t))}</code> {h(cut(one, 170))}')
+    if not lst:
+        lines.append('Пока ничего.')
+    return '\n'.join(lines), [[btn('🔄 Обновить', 'ntl'), btn('🔔 Уведомления', 'notif')], [btn('🏠 Меню', 'menu')]]
 
 
 def scr_admins(uid, note=''):
@@ -4726,12 +4946,23 @@ def scr_sw_srv(uid, note=''):
 
 def scr_sw_prio(uid):
     v = vpn()
-    order = prio_order(v, servers())
+    lst = servers()
+    order = prio_order(v, lst)
+    ar = v.get('auto_rank', True)
     lines = ['🔢 <b>Порядок приоритета</b>', '',
              'Работа идёт через первый живой сервер сверху. ⬆️ — поднять на одну позицию, ⏫ — в начало.', '']
-    lines += [f'{i + 1}. {h(n)}' for i, n in enumerate(order)]
+    lines += [f'{i + 1}. {h(n)} — {srv_quality(n)}' for i, n in enumerate(order)]
+    if ar:
+        rank = prio_rank(v, lst)
+        lines += ['', '🧠 <b>Умный порядок включён</b>: ненадёжные серверы я сам опускаю ниже устойчивых, а из VLESS и '
+                      'AnyTLS одного сервера ставлю вперёд тот, что лучше.']
+        lines.append('Сейчас порядок ваш.' if rank == order else
+                     'Сейчас работаю так: ' + ' → '.join(h(n) for n in rank[:5]))
+    else:
+        lines += ['', '✋ Умный порядок выключен: строго ваш порядок.']
     kb = [[btn(f'⬆️ {i + 1}. {n}'[:40], f'swu:{tag(n)}'), btn('⏫', f'swtop:{tag(n)}')]
           for i, n in enumerate(order) if i > 0]
+    kb.append([btn(('✅' if ar else '⬜') + ' 🧠 Умный порядок', 'swrk')])
     kb.append([btn('⬅️ Назад', 'sw')])
     return '\n'.join(lines), kb
 
@@ -4961,6 +5192,19 @@ def hist_before(ts, minutes=10):
     return ', '.join(out) + f' (за {minutes} мин до этого)'
 
 
+def cpu_avg(minutes=5, now=None):
+    """Средняя загрузка процессора за последние минуты, % (None — данных ещё мало)."""
+    now = now or time.time()
+    c = [x['c'] for x in HIST if x.get('c') is not None and now - x['t'] <= minutes * 60 + 15]
+    return sum(c) / len(c) if len(c) >= max(3, minutes) else None
+
+
+def cpu_line(avg=None):
+    a5, a60 = cpu_avg(5), cpu_avg(60)
+    parts = ([f'за 5 минут {a5:.0f}%'] if a5 is not None else []) + ([f'за час {a60:.0f}%'] if a60 is not None else [])
+    return 'в среднем ' + ', '.join(parts) if parts else ''
+
+
 def hist_summary():
     """Строка для экрана «Сервер»: как прошёл последний час."""
     if len(HIST) < 4:
@@ -5089,10 +5333,11 @@ def scr_srv(uid, note=''):
     lines.append(f'{h(osname)} · ядро {h(platform.release())}')
     lines.append(f'⏱ Работает без перезагрузки: {fmt_dur(sn["uptime"])}')
     lines.append('')
-    lp = sn['load'][1] / sn['cores']
-    lines.append(f'🧠 Процессор: <code>{bar(sn["cpu"] / 100)}</code> {sn["cpu"]:.0f}%')
-    lines.append(f'      нагрузка {sn["load"][0]:.2f} / {sn["load"][1]:.2f} / {sn["load"][2]:.2f} '
-                 f'(ядер {sn["cores"]})' + (' ⚠️' if lp >= c['load'] else ''))
+    a5 = cpu_avg(5)
+    hot = a5 is not None and a5 >= c['cpu']
+    lines.append(f'🧠 Процессор: <code>{bar(sn["cpu"] / 100)}</code> {sn["cpu"]:.0f}%' + (' ⚠️' if hot else ''))
+    if cpu_line():
+        lines.append(f'      {cpu_line()}')
     mp = 100 * m['used'] / max(m['total'], 1)
     lines.append(f'💾 Память: <code>{bar(mp / 100)}</code> {fmt_bytes(m["used"])} из {fmt_bytes(m["total"])} '
                  f'({mp:.0f}%)' + (' ⚠️' if mp >= c['ram'] else ''))
@@ -5125,7 +5370,7 @@ def scr_srv(uid, note=''):
             f' — шлюз сделает её ночью ({os_slot_text(os_slot())}).' if oc.get('auto', True) else
             ' (🔧 Управление → 🐧 Ubuntu).'))
     lines += ['', f'🚨 Уведомлю, если: диск ≥ {c["disk"]}%, память ≥ {c["ram"]}%, '
-                  f'нагрузка ≥ {c["load"]:g} на ядро, упадёт служба.']
+                  f'процессор ≥ {c["cpu"]}% дольше 5 минут, упадёт служба.']
     if note:
         lines += ['', note]
     lines.append(f'<i>Обновлено {time.strftime("%H:%M:%S")}</i>')
@@ -5134,8 +5379,7 @@ def scr_srv(uid, note=''):
         kb.append([btn('🚨 Пороги уведомлений', 'srvthr')])
     kb.append([btn('🏠 Меню', 'menu')])
     warn = lambda x: 'warn' if x else ''
-    rows = [['Процессор', f'{sn["cpu"]:.0f} %', ''],
-            ['Нагрузка', f'{sn["load"][0]:.2f} на {sn["cores"]} ядр.', warn(lp >= c['load'])],
+    rows = [['Процессор', f'{sn["cpu"]:.0f} %' + (f' · за 5 мин {a5:.0f} %' if a5 is not None else ''), warn(hot)],
             ['Память', f'{mp:.0f} % · {fmt_bytes(m["used"])}', warn(mp >= c['ram'])]]
     for d in sn['disks']:
         dp = 100 * d['used'] / max(d['total'], 1)
@@ -5245,7 +5489,6 @@ def mon_frame(m, left):
         f = ln.split()
         if len(f) == 2 and f[1].isdigit() and f[1] != '0' and time.time() - int(f[1]) < 180:
             peers += 1
-    la = open('/proc/loadavg').read().split()[0]
     gb = lambda b: f'{b / GB:.1f}'
     lines = [f'📊 <b>Монитор · {h(platform.node())}</b>', '', '<code>',
              f'ЦП  {spark(hs["cpu"], 100):<12} {cpu:4.0f}%',
@@ -5253,7 +5496,7 @@ def mon_frame(m, left):
              f'↓   {spark(hs["rx"], top):<12} {rx:6.1f} Мбит/с',
              f'↑   {spark(hs["tx"], top):<12} {tx:6.1f} Мбит/с',
              '</code>', f'🔐 WireGuard ↓ {wrx:.1f} ↑ {wtx:.1f} Мбит/с · на связи: {peers}',
-             f'🧠 Нагрузка {la} · ядер {os.cpu_count() or 1} · сеть {h(m["iface"] or "?")}',
+             f'🧠 Процессор {cpu_line() or "— собираю среднее"} · сеть {h(m["iface"] or "?")}',
              f'🛡 {mh}', '']
     lines.append(f'<i>{time.strftime("%H:%M:%S")} · обновляется раз в {MON_PERIOD} с'
                  + (f', ещё {int(left) // 60}:{int(left) % 60:02d}</i>' if left > 0 else ' — остановлено</i>'))
@@ -5299,8 +5542,8 @@ def mon_start(chat, mid):
 
 def scr_srv_thr(uid, note=''):
     c = srv_cfg()
-    text = ('🚨 <b>Пороги уведомлений</b>\n\nКогда присылать предупреждение. Нагрузка — среднее за 5 минут '
-            'в расчёте на одно ядро (1 = ядра заняты полностью).')
+    text = ('🚨 <b>Пороги уведомлений</b>\n\nКогда присылать предупреждение. Процессор — средняя загрузка '
+            'за 5 минут: короткие всплески не считаются.')
     if note:
         text += '\n\n' + note
 
@@ -5308,7 +5551,7 @@ def scr_srv_thr(uid, note=''):
         return [btn(('✅ ' if c[key] == x else '') + fmt(x), f'srvt:{key}:{x}') for x in vals]
     kb = [[btn('💿 Диск заполнен на:', 'noop')], row('disk', (80, 85, 90, 95), lambda x: f'{x}%'),
           [btn('💾 Память занята на:', 'noop')], row('ram', (85, 90, 95), lambda x: f'{x}%'),
-          [btn('🧠 Нагрузка на ядро:', 'noop')], row('load', (1.5, 2.0, 3.0), lambda x: f'×{x:g}'),
+          [btn('🧠 Процессор занят на:', 'noop')], row('cpu', (80, 90, 95), lambda x: f'{x}%'),
           [btn('⬅️ Сервер', 'srv')]]
     return text, kb
 
@@ -5337,6 +5580,19 @@ def top_mem(n=3):
     try:
         out = run(['ps', '-eo', 'rss=,comm=', '--sort=-rss'], 10).stdout.split('\n')[:n]
         items = [f'{x.split(None, 1)[1]} {fmt_bytes(int(x.split()[0]) * 1024)}' for x in out if x.strip()]
+        return '\nБольше всех: ' + h(', '.join(items)) if items else ''
+    except Exception:
+        return ''
+
+
+def top_cpu(n=3):
+    """Кто занимает процессор прямо сейчас: «\nБольше всех: mihomo 64%, python3 9%» (доля всех ядер)."""
+    try:
+        out = run(['top', '-b', '-n', '2', '-d', '1', '-w', '200'], 15).stdout
+        rows = re.findall(r'^\s*\d+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S\s+([\d.,]+)\s+[\d.,]+\s+\S+\s+(.+?)\s*$',
+                          out[out.rindex('PID '):], re.M)[:n]
+        cores = os.cpu_count() or 1
+        items = [f'{c} {float(p.replace(",", ".")) / cores:.0f}%' for p, c in rows if float(p.replace(',', '.')) >= 1]
         return '\nБольше всех: ' + h(', '.join(items)) if items else ''
     except Exception:
         return ''
@@ -5374,10 +5630,13 @@ def srv_tick():
          + (f'\nКак росла: {h(hist_before(time.time(), 30))}.' if hist_before(time.time(), 30) else '')
          + top_mem(),
          f'✅ Память в норме ({mp:.0f}%)')
-    lp = sn['load'][1] / sn['cores']
-    flag('load', lp >= c['load'], lp < c['load'] * 0.7,
-         f'🧠 <b>Высокая нагрузка на процессор</b>: {sn["load"][1]:.2f} при {sn["cores"]} ядрах',
-         '✅ Нагрузка на процессор в норме')
+    for k in ('load', '_n_load'):
+        al.pop(k, None)                       # до 2.11.2 порог был в «средней нагрузке»
+    a5 = cpu_avg(5)
+    if a5 is not None:
+        flag('cpu', a5 >= c['cpu'], a5 < c['cpu'] - 15,
+             f'🧠 <b>Процессор занят на {a5:.0f}%</b> уже больше 5 минут' + top_cpu(),
+             f'✅ Процессор разгрузился ({a5:.0f}%)')
     if sn['temp'] is not None:
         flag('temp', sn['temp'] >= 85, sn['temp'] < 75,
              f'🌡 <b>Перегрев процессора: {sn["temp"]:.0f}°C</b>\nПри перегреве процессор снижает частоту, а при '
@@ -5654,7 +5913,7 @@ def os_reboot(why, uid=None):
                 + (f' (ядро {h(platform.release())} → {h(newk)})' if newk and newk != platform.release() else '')
                 + '. VPN пропадёт примерно на минуту, MikroTik на это время уйдёт на резервный канал, если он настроен.')
         add_event('Ночная перезагрузка шлюза')
-        notify('os', text, keep=False)
+        notify('os', text, keep=False, auto=True)
     time.sleep(3)
     run(['systemctl', 'reboot'], 10)
 
@@ -5689,7 +5948,8 @@ def os_after_boot():
         save_state()
     text = '\n'.join(lines)
     add_event(plain(text).split('\n')[0])
-    notify('os' if b.get('why') == 'night' else 'actions', text, keep=False)
+    notify('os' if b.get('why') == 'night' else 'actions', text, keep=False,
+           auto=b.get('why') == 'night' and not need and down < 600)
     return True
 
 
@@ -7077,8 +7337,10 @@ def vs_check(vid):
         la = st.get('LOAD', '').split()
         mt, mu = (int(z) for z in st.get('MEM', '0 0').split()[:2])
         dt, df = (int(z) for z in st.get('DISK', '0 0').split()[:2])
-        sysl.append(f'Сервер: работает {fmt_dur(up)}, нагрузка {la[0] if la else "?"}'
-                    + (f' на {la[3]} ядр.' if len(la) > 3 else '')
+        # на своём сервере есть только средняя нагрузка — переводим в долю всех ядер
+        pc = min(100, round(100 * float(la[0]) / max(int(la[3]), 1))) if len(la) > 3 else None
+        sysl.append(f'Сервер: работает {fmt_dur(up)}'
+                    + (f', процессор загружен примерно на {pc}%' if pc is not None else '')
                     + f', память {fmt_bytes(mu)} из {fmt_bytes(mt)}, диск свободно {fmt_bytes(df)} из {fmt_bytes(dt)}')
     except Exception:
         pass
@@ -7381,6 +7643,11 @@ def handle_vs(uid, data, chat, mid):
         return scr_vs_one(uid, vid)
     if not x:
         return scr_vs(uid, '⚠️ Сервер не найден')
+    if act == 'atno':
+        with lock:
+            x['at_no'] = True
+            save_state()
+        return scr_vs_one(uid, vid, '🙅 Больше не предложу AnyTLS для этого сервера. Поставить можно кнопкой ниже.')
     if act == 'pa':
         act = 'paon' if x.get('pass_off') else 'paoff'
     if act in VS_CONFIRM:
@@ -7972,7 +8239,7 @@ def bk_run_auto():
     if not b['dest']:
         text += '\nКопия лежит только на сервере (места отправки не выбраны).'
     text += f'\n\nСледующий: {time.strftime("%d.%m.%Y %H:%M", time.localtime(b["next"]))}'
-    notify('backup', text, keep=bool(errs))
+    notify('backup', text, keep=bool(errs), auto=not errs and bool(b['dest']))
 
 
 def backup_tick():
@@ -10294,7 +10561,7 @@ def storm_tick(conns=None):
         add_event(f'Шторм соединений к {k}: {len(lst)}, закрыто {closed}')
         if inc():
             inc_ev(f'шторм соединений к {k}: {len(lst)}, закрыто {closed}')
-        notify('dead', text, keep=again)
+        notify('dead', text, keep=again, auto=not again and not loop)
         break
 
 
@@ -10637,6 +10904,7 @@ def block_loop():
                 ch_tick()
             idle_weekly()
             proto_tick()
+            at_offer_tick()
         except Exception:
             log('block_loop:', traceback.format_exc())
         time.sleep(30)
@@ -12156,7 +12424,419 @@ def panel_input(uid, chat, m, kind, ctx, text):
         return send(chat, *scr_panel(uid, f'✅ Порт панели: {port}.'))
 
 
-SCREENS = {'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
+# ---------------- сверка клиентов: кто должен иметь доступ и кто имеет ----------------
+RECON_EVERY = 3600
+recon_rt = {'ts': 0, 'told': 0}
+
+
+def recon_wg(tool, ifn, want):
+    """Расхождения одного WireGuard-интерфейса: [(ключ, что не так)]. want — {ключ: ip}."""
+    r = run([tool, 'show', ifn, 'allowed-ips'], 10)
+    if r.returncode != 0:
+        return []                                   # интерфейс не поднят — этим занимаются другие сторожа
+    have = {}
+    for ln in r.stdout.splitlines():
+        f = ln.split()
+        if f:
+            have[f[0]] = [x.split('/')[0] for x in f[1:] if x != '(none)']
+    out = [(k, 'нет доступа') for k in want if k not in have]
+    out += [(k, 'лишний доступ') for k in have if k not in want and k != exam_rt['pub']]
+    out += [(k, 'не тот адрес') for k in want if k in have and want[k] not in have[k]]
+    return out
+
+
+def recon_diff():
+    """[(протокол, имя клиента или None, ключ, что не так)] — база бота против того, что реально работает."""
+    peers = wg_state()['peers']
+    out = []
+    rows = recon_wg('wg', WG_IF, {k: p['ip'] for k, p in peers.items() if p['enabled'] and not p.get('wg_off')})
+    out += [('WireGuard', (peers.get(k) or {}).get('name'), k, w) for k, w in rows]
+    if awg_on() and shutil.which('awg'):
+        by = {p['awg']['pub']: p for p in peers.values() if p.get('awg')}
+        rows = recon_wg('awg', AWG_IF, {k: awg_ip(p) for k, p in by.items() if p['enabled']})
+        out += [('AmneziaWG', (by.get(k) or {}).get('name'), k, w) for k, w in rows]
+    if not render_rt['user_listeners']:
+        try:
+            m = re.search(rf'- name: {re.escape(VLESS_NAME)}\n(.*?)reality-config:',
+                          open(MIHOMO_CFG, encoding='utf-8').read(), re.S)
+        except OSError:
+            return out
+        have = set(re.findall(r'uuid:\s*(\S+)', m.group(1))) if m else set()
+        by = {p['vless']['uuid']: p for p in peers.values() if (p.get('vless') or {}).get('uuid')}
+        want = {u for u, p in by.items() if p['enabled']} if vless_on() else set()
+        out += [('VLESS', by[u]['name'], u, 'нет доступа') for u in want - have]
+        out += [('VLESS', (by.get(u) or {}).get('name'), u, 'лишний доступ') for u in have - want]
+    return out
+
+
+def recon_text(diff):
+    return '\n'.join(f'• {h(name or "неизвестный ключ " + key[:8] + "…")} · {proto}: {what}'
+                     for proto, name, key, what in diff[:10]) + (f'\n…и ещё {len(diff) - 10}' if len(diff) > 10 else '')
+
+
+def recon_run():
+    """Сверить и исправить. → ('ok'|'fixed'|'bad', расхождения)"""
+    diff = recon_diff()
+    recon_rt['last'] = time.strftime('%H:%M') + ', всё сходится'
+    if diff:
+        time.sleep(15)                              # вдруг как раз сейчас кто-то меняет клиентов
+        diff = [x for x in recon_diff() if x in diff]
+    if not diff:
+        return 'ok', []
+    errs = peers_apply()
+    time.sleep(3)
+    left = recon_diff()
+    recon_rt['last'] = time.strftime('%H:%M') + (', есть расхождения' if left else f', исправлено: {len(diff)}')
+    strange = [x for x in diff if x[1] is None]
+    names = sorted({x[1] or 'неизвестный ключ' for x in diff})
+    add_event('Сверка клиентов: ' + ('не исправлено' if left else 'исправлено') + ' — ' + ', '.join(names)[:200])
+    if left:
+        if time.time() - recon_rt['told'] > 6 * 3600:
+            recon_rt['told'] = time.time()
+            notify('actions', '⚠️ <b>Доступ клиентов расходится с базой, исправить не вышло</b>\n\n' + recon_text(left)
+                   + ('\n\n' + h('; '.join(errs))[:400] if errs else ''), keep=True)
+        return 'bad', left
+    recon_rt['told'] = 0
+    # ключ, которого бот не знает, — повод сказать всегда: его добавили мимо бота
+    notify('actions', '🧾 <b>Сверка клиентов: исправил расхождения</b>\n\n' + recon_text(diff)
+           + ('\n\nНеизвестный ключ добавили на сервер мимо бота. Доступ по нему закрыт. Если это были не вы, проверьте, '
+              'кто ещё заходит на сервер.' if strange else ''), auto=not strange, keep=bool(strange))
+    return 'fixed', diff
+
+
+# ---------------- самоэкзамен: пройти путь клиента целиком ----------------
+# Раз в сутки, ночью, бот подключается к шлюзу как обычный клиент: временный ключ, отдельное сетевое пространство,
+# рукопожатие, DNS, сайты. Обычные проверки смотрят на части (служба жива, сервер отвечает), а эта ловит то, что
+# видит клиент: «подключено, а сайты не открываются». Не прошло — чинит и проверяет снова.
+EXAM_NS = 'vpngw-exam'
+EXAM_IF = 'vgwexam0'
+EXAM_AT = 5 * 60 + 20              # 05:20 — после окна обслуживания
+EXAM_SITES = [('Telegram', 'api.telegram.org', '/'), ('YouTube', 'www.youtube.com', '/generate_204'),
+              ('Google', 'www.google.com', '/generate_204'), ('Яндекс', 'ya.ru', '/')]
+exam_rt = {'pub': None, 'busy': False}
+# выполняется внутри отдельного сетевого пространства: свой DNS-запрос (мимо настроек шлюза), затем curl
+EXAM_SCRIPT = r'''
+import json, os, socket, struct, subprocess, sys
+dns, sites = sys.argv[1], json.loads(sys.argv[2])
+def ask(host):
+    q = os.urandom(2) + struct.pack('>HHHHH', 256, 1, 0, 0, 0) + b''.join(
+        bytes([len(x)]) + x.encode() for x in host.split('.')) + b'\0' + struct.pack('>HH', 1, 1)
+    for _ in range(4):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
+        try:
+            s.sendto(q, (dns, 53)); d = s.recv(2048)
+        except OSError:
+            continue
+        finally:
+            s.close()
+        n, i = struct.unpack('>H', d[6:8])[0], len(q)
+        for _ in range(n):
+            while d[i] and d[i] < 192: i += d[i] + 1
+            i += 2 if d[i] >= 192 else 1
+            t, _c, _t, l = struct.unpack('>HHIH', d[i:i + 10]); i += 10
+            if t == 1: return '.'.join(map(str, d[i:i + 4]))
+            i += l
+        return ''
+    return None
+out = {}
+for name, host, path in sites:
+    ip = ask(host)
+    if not ip:
+        out[name] = [None if ip is None else '', 0]; continue
+    code = '000'
+    for _ in range(2):
+        r = subprocess.run(['curl', '-4', '-s', '--noproxy', '*', '-o', '/dev/null', '-m', '12', '--resolve', f'{host}:443:{ip}', '-w',
+                            '%{http_code}', f'https://{host}{path}'], capture_output=True, text=True)
+        code = r.stdout.strip()[-3:] or '000'
+        if code != '000': break
+    out[name] = [ip, int(code)]
+print(json.dumps(out))
+'''
+
+
+class ExamSkip(Exception):
+    """Сам экзамен провести не удалось (нет нужного в системе) — это не поломка VPN."""
+
+
+def exam_clean():
+    run(['ip', 'netns', 'del', EXAM_NS], 10)
+    run(['ip', 'link', 'del', EXAM_IF], 10)         # если до переноса дело не дошло
+
+
+def exam_tunnel(proto):
+    """Клиент WireGuard или AmneziaWG. → [(шаг, успех, подробность)]"""
+    awg = proto == 'AmneziaWG'
+    tool, srv_if, kind, net = ('awg', AWG_IF, 'amneziawg', awg_net()) if awg else ('wg', WG_IF, 'wireguard', WG_NET)
+
+    def must(cmd):
+        r = run(cmd, 15)
+        if r.returncode != 0:
+            raise ExamSkip(f'{" ".join(map(str, cmd[:4]))}: {(r.stderr or r.stdout).strip()[-150:]}')
+        return r.stdout.strip()
+    r = run([tool, 'show', srv_if, 'listen-port'], 5)
+    port = r.stdout.strip()
+    if r.returncode != 0 or not port.isdigit():
+        return [('служба', False, f'{srv_if} не поднят')]
+    spub = must([tool, 'show', srv_if, 'public-key'])
+    used = {p['ip'].rsplit('.', 1)[1] for p in wg_state()['peers'].values()}
+    n = next((i for i in range(254, 1, -1) if str(i) not in used and i != DNS_HOST), None)
+    if not n:
+        raise ExamSkip('нет свободного адреса')
+    ip = f'{net}.{n}'
+    priv, pub, psk = gen_wg_keys()
+    exam_clean()
+    d = tempfile.mkdtemp(prefix='exam-')            # 0700: ключи видит только root
+    try:
+        conf, pskf = os.path.join(d, 'c.conf'), os.path.join(d, 'psk')
+        lines = ['[Interface]', f'PrivateKey = {priv}']
+        if awg:
+            prm = awg_cfg().get('params') or {}
+            lines += [f'{k} = {prm[k]}' for k in AWG_KEYS if k in prm]
+        lines += ['', '[Peer]', f'PublicKey = {spub}', f'PresharedKey = {psk}', f'Endpoint = 127.0.0.1:{port}',
+                  'AllowedIPs = 0.0.0.0/0', '']
+        with open(conf, 'w') as f:
+            f.write('\n'.join(lines))
+        with open(pskf, 'w') as f:
+            f.write(psk + '\n')
+        # интерфейс создаём здесь, а переносим в отдельное пространство: его UDP-сокет остаётся на шлюзе и
+        # достаёт до порта сервера через 127.0.0.1, а трафик «клиента» идёт только в туннель
+        must(['ip', 'link', 'add', EXAM_IF, 'type', kind])
+        must([tool, 'setconf', EXAM_IF, conf])
+        must(['ip', 'netns', 'add', EXAM_NS])
+        must(['ip', 'link', 'set', EXAM_IF, 'netns', EXAM_NS])
+        for c in (['addr', 'add', f'{ip}/32', 'dev', EXAM_IF], ['link', 'set', 'lo', 'up'],
+                  ['link', 'set', EXAM_IF, 'mtu', '1280', 'up'], ['route', 'add', 'default', 'dev', EXAM_IF]):
+            must(['ip', '-n', EXAM_NS] + c)
+        exam_rt['pub'] = pub
+        must([tool, 'set', srv_if, 'peer', pub, 'preshared-key', pskf, 'allowed-ips', f'{ip}/32'])
+        r = run(['ip', 'netns', 'exec', EXAM_NS, 'python3', '-c', EXAM_SCRIPT, f'{net}.{DNS_HOST}',
+                 json.dumps(EXAM_SITES)], 200)
+        try:
+            res = json.loads(r.stdout)
+        except ValueError:
+            raise ExamSkip('проверка не запустилась: ' + (r.stderr or '')[-150:])
+        hs = run([tool, 'show', srv_if, 'latest-handshakes'], 5).stdout
+        up = any(ln.split()[0] == pub and ln.split()[-1] != '0' for ln in hs.splitlines() if ln.split())
+        steps = [('подключение', up, '' if up else 'нет рукопожатия')]
+        if up:
+            dns = any(x[0] for x in res.values())
+            steps.append(('DNS', dns, '' if dns else 'имена сайтов не находятся'))
+            if dns:
+                steps += [(k, bool(x[1]), '' if x[1] else 'не открывается' if x[0] else 'имя не находится')
+                          for k, x in res.items()]
+        return steps
+    finally:
+        run([tool, 'set', srv_if, 'peer', pub, 'remove'], 10)
+        exam_rt['pub'] = None
+        exam_clean()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def exam_vless():
+    pub = next((k for k, p in wg_state()['peers'].items() if p['enabled'] and (p.get('vless') or {}).get('uuid')), None)
+    if not pub:
+        return None                                 # подключаться некем: вход включится с первым клиентом
+    v = vless_cfg()
+    c = vless_check(vless_url(wg_state()['peers'][pub]['vless']['uuid'], '127.0.0.1', v['port']), geo=False)
+    return [('подключение и сайт', bool(c.get('ok')), '' if c.get('ok') else str(c.get('err') or '')[:150])]
+
+
+def exam_once():
+    """{протокол: [(шаг, успех, подробность)] | 'текст, почему не проверен'}"""
+    out = {}
+    jobs = [('WireGuard', lambda: exam_tunnel('WireGuard'))]
+    if awg_on():
+        jobs.append(('AmneziaWG', lambda: exam_tunnel('AmneziaWG')))
+    if vless_on():
+        jobs.append(('VLESS', exam_vless))
+    for name, fn in jobs:
+        try:
+            r = fn()
+        except ExamSkip as e:
+            r = f'не проверен: {e}'
+        except Exception as e:
+            log('самоэкзамен:', traceback.format_exc())
+            r = f'не проверен: {e}'
+        if r is not None:
+            out[name] = r
+    return out
+
+
+def exam_fails(res):
+    return [(p, s, t) for p, st in res.items() if isinstance(st, list) for s, ok, t in st if not ok]
+
+
+def exam_text(res):
+    lines = []
+    for p, st in res.items():
+        if isinstance(st, list):
+            lines.append(f'<b>{p}</b>: ' + ' · '.join(f'{"✅" if ok else "❌"} {h(s)}' + (f' ({h(t)})' if t else '')
+                                                       for s, ok, t in st))
+        else:
+            lines.append(f'<b>{p}</b>: ▫️ {h(st)}')
+    return '\n'.join(lines)
+
+
+def exam_heal(fails, hard):
+    """Починка по нарастающей. hard — можно перезапускать службы (только ночью)."""
+    if not hard:
+        peers_apply()
+        route_tick()
+        route_tick()                                # сторож маршрутов чинит со второй проверки подряд
+        return 'обновил клиентов и маршруты'
+    done = []
+    noconn = {p for p, s, _ in fails if s in ('подключение', 'служба')}
+    for p, unit in (('WireGuard', f'wg-quick@{WG_IF}'), ('AmneziaWG', AWG_UNIT)):
+        if p in noconn:
+            run(['systemctl', 'restart', unit], 60)
+            done.append(f'перезапустил {p}')
+    if any(p not in noconn for p, _, _ in fails):
+        run(['systemctl', 'restart', 'mihomo'], 60)
+        done.append('перезапустил mihomo')
+    time.sleep(20)
+    return ', '.join(done)
+
+
+def exam_run(night=False, step=None):
+    """Экзамен с починкой. → запись для state['exam'] или None, если уже идёт."""
+    if exam_rt['busy']:
+        return None
+    exam_rt['busy'] = True
+    try:
+        say_ = step or (lambda t: None)
+        say_('подключаюсь к шлюзу как клиент')
+        res = exam_once()
+        fails, first, acts = exam_fails(res), None, []
+        if fails:
+            first = exam_text(res)
+            for hard in ((False, True) if night else (False,)):
+                say_('нашёл поломку, чиню')
+                acts.append(exam_heal(fails, hard))
+                say_('проверяю ещё раз')
+                res = exam_once()
+                fails = exam_fails(res)
+                if not fails:
+                    break
+        rec = {'ts': time.time(), 'ok': not fails, 'fixed': bool(first) and not fails, 'text': exam_text(res),
+               'first': first, 'acts': acts, 'night': night,
+               'seen': any(isinstance(x, list) for x in res.values())}
+        with lock:
+            state['exam'] = rec
+            save_state()
+        return rec
+    finally:
+        exam_rt['busy'] = False
+
+
+def exam_night():
+    if api_down() or inc():
+        return False                                # сбой уже разбирают — экзамен сейчас ничего не добавит
+    rec = exam_run(night=True)
+    if not rec:
+        return False
+    if not rec['ok']:
+        time.sleep(600)                             # короткий обрыв у провайдера — не повод будить
+        again = exam_run(night=True)
+        rec = again or rec
+    if not rec['ok']:
+        add_event('Самоэкзамен не пройден')
+        notify('dead', '🎓 <b>Самоэкзамен не пройден: клиенты могут не попасть в интернет</b>\n\n' + rec['text']
+               + '\n\nЧто пробовал: ' + h('; '.join(rec['acts'])) + '. Не помогло.\nПодробнее: 🔧 Управление → '
+                 '🩺 Самодиагностика → 🧪 Проверить всё.', keep=True)
+    elif rec['fixed']:
+        add_event('Самоэкзамен: нашёл поломку и починил')
+        notify('dead', '🎓 <b>Самоэкзамен нашёл поломку, и я её починил</b>\n\nБыло:\n' + rec['first']
+               + '\n\nСделал: ' + h('; '.join(rec['acts'])) + '.', auto=True)
+    return True
+
+
+def api_down():
+    try:
+        api('/version')
+        return False
+    except Exception:
+        return True
+
+
+def exam_loop():
+    time.sleep(300)
+    exam_clean()                                    # бот мог перезапуститься посреди экзамена
+    while True:
+        try:
+            if time.time() - recon_rt['ts'] >= RECON_EVERY and not apply_rt['pending']:
+                recon_rt['ts'] = time.time()
+                recon_run()
+            t = time.localtime()
+            m, today = t.tm_hour * 60 + t.tm_min, time.strftime('%Y-%m-%d')
+            if state.get('exam_on', True) and EXAM_AT <= m < EXAM_AT + 60 and state.get('exam_day') != today \
+                    and not (state.get('os') or {}).get('job') and not state.get('upd_guard'):
+                if exam_night():
+                    with lock:
+                        state['exam_day'] = today
+                        save_state()
+        except Exception:
+            log('exam_loop:', traceback.format_exc())
+        time.sleep(60)
+
+
+def scr_exam(uid, note=''):
+    e = state.get('exam')
+    lines = ['🎓 <b>Самоэкзамен</b>', '',
+             'Бот подключается к шлюзу как обычный клиент, с временным ключом, и проверяет то, что видит человек: '
+             'подключение, DNS, сайты. VLESS проверяет ключом одного из ваших клиентов, это несколько килобайт.',
+             '', ('🌙 Каждую ночь в 05:20. Нашёл поломку — чинит (может перезапустить WireGuard или mihomo), пишет, только '
+                  'если не вышло.' if state.get('exam_on', True) else '⛔ Ночная проверка выключена.'), '']
+    if exam_rt['busy']:
+        lines.append('⏳ Сейчас идёт проверка…')
+    if e:
+        head = '⚠️ ничего проверить не удалось' if not e.get('seen', True) else \
+            '✅ сдан после починки' if e['fixed'] else '✅ сдан' if e['ok'] else '❌ не сдан'
+        lines += [f'Последний, {fmt_ago(e["ts"])}: <b>{head}</b>', e['text']]
+        if e.get('acts'):
+            lines.append(f'🔧 {h("; ".join(e["acts"]))}')
+    else:
+        lines.append('Ещё не проводился.')
+    r = recon_rt.get('last')
+    lines += ['', '🧾 <b>Сверка клиентов</b>, каждый час: у кого должен быть доступ и у кого он есть.'
+              + (f' Последняя: {r}.' if r else '')]
+    if note:
+        lines += ['', note]
+    kb = [[btn('▶️ Проверить сейчас', 'exm:go'), btn('🧾 Сверить клиентов', 'exm:rec')]]
+    if is_owner(uid):
+        kb.append([btn(('✅' if state.get('exam_on', True) else '⬜') + ' 🌙 Каждую ночь', 'exm:on')])
+    kb.append([btn('🔄 Обновить', 'exm'), btn('⬅️ Самодиагностика', 'diag')])
+    return '\n'.join(lines), kb
+
+
+def handle_exm(uid, data, chat, mid):
+    act = data.split(':')[1]
+    if act == 'on' and is_owner(uid):
+        with lock:
+            state['exam_on'] = not state.get('exam_on', True)
+            save_state()
+        return scr_exam(uid)
+    if act == 'rec':
+        edit(chat, mid, '🧾 Сверяю клиентов с базой…')
+        st, diff = recon_run()
+        return scr_exam(uid, {'ok': '✅ Всё сходится.', 'fixed': '🔧 Были расхождения, исправил:\n',
+                              'bad': '⚠️ Есть расхождения, исправить не вышло:\n'}[st] + (recon_text(diff) if diff else ''))
+    if act == 'go':
+        if exam_rt['busy']:
+            return scr_exam(uid)
+
+        def job():                                  # минута-две: не держим опрос Telegram
+            exam_run(step=lambda t: edit(chat, mid, f'🎓 Самоэкзамен: {t}… Обычно до минуты.'))
+            e = state.get('exam') or {}
+            edit(chat, mid, *scr_exam(uid, '' if e.get('ok') else
+                                      'Днём я не перезапускаю службы сам, чтобы не оборвать клиентов. Попробуйте '
+                                      '🔧 Управление → ♻️ Перезапуск mihomo.'))
+        edit(chat, mid, '🎓 Самоэкзамен: начинаю…')
+        threading.Thread(target=job, daemon=True).start()
+        return None
+    return scr_exam(uid)
+
+
+SCREENS = {'exm': scr_exam, 'ntl': scr_quiet, 'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
            'manage': scr_manage, 'notif': scr_notif, 'admins': scr_admins, 'log': scr_log,
            'set': scr_settings, 'em': scr_email, 'subs': scr_subs, 'srv': scr_srv,
            'srvthr': scr_srv_thr, 'vs': scr_vs, 'os': scr_os, 'bk': scr_bk, 'cl': scr_clean, 'wg': scr_wg, 'wgep': scr_wg_ep, 'wgstat': scr_wg_stat, 'swr': scr_sw_route, 'swl': scr_sw_list, 'diag': scr_diag, 'swe': scr_sw_exc, 'svs': scr_svc, 'sw': scr_sw, 'sws': scr_sw_srv, 'swp': scr_sw_prio,
@@ -12888,6 +13568,13 @@ def handle_sw(uid, data, chat, mid):
                 v['manual_since'] = time.time()
             save_state()
         return scr_sw(uid)
+    if data == 'swrk':
+        with lock:
+            v['auto_rank'] = not v.get('auto_rank', True)
+            save_state()
+        add_event(f'{who} {"включил" if v["auto_rank"] else "выключил"} умный порядок серверов')
+        prio_tick()
+        return scr_sw_prio(uid)
     if data == 'swsc':
         with lock:
             v['svc_check'] = not v.get('svc_check', True)
@@ -13386,7 +14073,8 @@ def handle_callback(cq):
         elif data.startswith('srvt:'):
             _, key, val = data.split(':')
             with lock:
-                srv_cfg()[key] = float(val) if key == 'load' else int(val)
+                if key in SRV_DEFAULTS:
+                    srv_cfg()[key] = int(float(val))
                 save_state()
             text, kb = scr_srv_thr(uid, '✅ Сохранено')
         elif data == 'srvclean':
@@ -13406,6 +14094,11 @@ def handle_callback(cq):
             text, kb = handle_blk(uid, data, chat, mid)
         elif data.startswith('pnl:'):
             text, kb = handle_pnl(uid, data, chat, mid)
+        elif data.startswith('exm:'):
+            res = handle_exm(uid, data, chat, mid)
+            if res is None:
+                return
+            text, kb = res
         elif data.startswith('svm:'):
             text, kb = handle_svm(uid, data, chat, mid)
         elif data.startswith('prt:'):
@@ -13445,6 +14138,13 @@ def handle_callback(cq):
             text, kb = res
         elif data.startswith('em:'):
             text, kb = handle_em(uid, data, chat, mid)
+        elif data == 'ntq':
+            if is_owner(uid):
+                with lock:
+                    state['quiet'] = not quiet_on()
+                    save_state()
+                add_event(f'{admin_name(uid)}: тихий режим ' + ('включён' if quiet_on() else 'выключен'))
+            text, kb = scr_notif(uid)
         elif data.startswith('nt:'):
             with lock:
                 n = state['admins'][str(uid)]['notify']
@@ -14514,7 +15214,8 @@ def vs_night():
     if report:
         text = '🌙 <b>Ночное обслуживание своих серверов</b>\n\n' + '\n'.join(report)
         add_event('Ночное обслуживание своих серверов')
-        notify('os', text, keep=any(r.startswith(('🔴', '⚠️')) for r in report))
+        bad = any(r.startswith(('🔴', '⚠️')) for r in report)
+        notify('os', text, keep=bad, auto=not bad)
 
 
 def vs_rel_tick():
@@ -14540,6 +15241,9 @@ def vs_rel_tick():
                 'с проверкой из России и откатом, если что-то сломается.'
     owner_on = (state['admins'].get(str(OWNER)) or {}).get('notify', {}).get('os', True)
     add_event(f'Вышел Xray {rel["tag"]}')
+    if c.get('xray') == 'auto' and quiet_on():
+        quiet_log(text)                       # поставит сам ночью — беспокоить незачем
+        return
     if owner_on:
         send(OWNER, gw_prefix(text), [[btn('⬆️ Обновить сейчас', 'vs:updall'), btn('🛰 Серверы', 'vs')]])
     notify('os', text, exclude=OWNER)
@@ -15229,7 +15933,7 @@ def mh_tick():
             save_state()
         notify('os', f'🧱 Вышел mihomo <b>{h(tagname)}</b> (у вас {h(cur)}). ' + (
             f'Поставлю сам ночью ({os_slot_text(os_slot())}), когда релизу будет 3 дня; если станет хуже — '
-            'верну прежний.' if c['auto'] else 'Обновить: 🔧 Управление → 🆕 Обновления → 🧱 mihomo.'))
+            'верну прежний.' if c['auto'] else 'Обновить: 🔧 Управление → 🆕 Обновления → 🧱 mihomo.'), auto=c['auto'])
     today = time.strftime('%Y-%m-%d')
     if not c['auto'] or time.time() - rel.get('ts', 0) < MH_SETTLE or c.get('night_day') == today:
         return
@@ -15245,7 +15949,7 @@ def mh_tick():
     except Exception as e:
         ok, txt = False, f'mihomo {tagname} не обновлён: {e}'
     notify('os', ('🧱 ' if ok else '⚠️ ') + h(txt) + ('' if ok else
-                  '\nПрежняя версия работает; эту версию сам больше ставить не буду.'), keep=not ok)
+                  '\nПрежняя версия работает; эту версию сам больше ставить не буду.'), keep=not ok, auto=True)
 
 
 def start_self_update(chat):
@@ -15699,7 +16403,8 @@ def peers_apply(vl=True):
     if errs:
         if not apply_rt['pending']:
             apply_rt.update(pending=True, since=time.time())
-        if time.time() - apply_rt['told'] > 6 * 3600:
+        # одна осечка — не повод беспокоить: через 5 минут повтор, и только если снова не вышло — пишем
+        if time.time() - apply_rt['since'] >= 240 and time.time() - apply_rt['told'] > 6 * 3600:
             apply_rt['told'] = time.time()
             notify('actions', '⚠️ <b>Изменения клиентов не применились</b>\n' + h('\n'.join(errs))[:600]
                    + '\n\nВключение/выключение/удаление клиентов может не действовать. Повторяю раз в 5 минут.')
@@ -15824,7 +16529,8 @@ def watcher():
                 elif time.time() - last_manual[0] > WATCH_EVERY * 2:
                     notify('switch', f'🔁 <b>Переключился на {h(cur)}</b>, потому что {h(why)}.\n\n'
                                      f'Было: {h(prev)} · режим: {MODE_RU[mode]}\n'
-                                     f'Пинг: {fmt_delay(info)} · внешний IP: <code>{h(exit_ip())}</code>')
+                                     f'Пинг: {fmt_delay(info)} · внешний IP: <code>{h(exit_ip())}</code>', auto=True)
+                    flap_hit()
             prev = cur
             alive = server_info(cur).get('alive', True)
             dead_cnt = 0 if alive else dead_cnt + 1
@@ -15839,6 +16545,7 @@ def watcher():
             if time.time() - last_tr >= TRAFFIC_EVERY:
                 sample_traffic()
                 last_tr = time.time()
+            srvq_tick()
             prio_tick()
         except Exception as e:
             api_bad += 1
@@ -17252,7 +17959,7 @@ def startup_reports():
     elif os_after_boot():
         pass
     elif not state.get('upd_pending'):
-        notify('actions', f'✅ <b>Бот запущен</b> · версия {h(BOT_VERSION)}\nVPN-шлюз на связи.')
+        notify('actions', f'✅ <b>Бот запущен</b> · версия {h(BOT_VERSION)}\nVPN-шлюз на связи.', auto=True)
 
 
 # ---------------- вид экранов: «Обычный», «Вестник», «Чек» ----------------
@@ -18037,7 +18744,7 @@ def clock_tick():
         notify('server', f'🕒 <b>Часы шлюза {"спешили" if off > 0 else "отставали"} на {fmt_dur(abs(off))}</b>\n'
                          + ('Исправил: синхронизация времени снова работает.' if ok else
                             'Исправить не удалось — проверьте синхронизацию времени: <code>timedatectl</code>')
-                         + '\nС таким расхождением VPN-серверы (REALITY) могут не принимать соединения.')
+                         + '\nС таким расхождением VPN-серверы (REALITY) могут не принимать соединения.', auto=ok)
 
 
 def mihomo_cfg_ok(path):
@@ -18170,6 +18877,7 @@ def notify_targets(kind):
                 if a['notify'].get(kind, True) and (LINK_MODE or 'm' in gw_allowed(int(uid)))]
 
 
+INC_QUIET = 180                   # тихий режим: короче 3 минут — чинит молча
 INC_TITLE = {'vpn': 'VPN не работает', 'mihomo': 'mihomo не отвечает'}
 
 
@@ -18222,6 +18930,15 @@ def inc_text(i, final=False):
 
 def inc_cards(i, final=False):
     """Разослать/обновить карточку сбоя. Первая отправка — со звуком, правки — тихо (Telegram их не озвучивает)."""
+    if quiet_on() and not i.get('loud') and not i.get('cards'):
+        if final or time.time() - i['ts'] < INC_QUIET:
+            i['edit_ts'] = time.time()
+            with lock:
+                save_state()
+            return
+    if not final and not i.get('loud'):
+        i['loud'] = True
+        mail_async('dead', plain(inc_text(i)))
     text = inc_text(i, final)
     kb = [[btn('✔️ Понятно', 'ok'), btn('🩺 Подробнее', 'ninc')]] if final else \
         [[btn('🔄 Проверить ещё раз', 'incre'), btn('🏠 Меню', 'nmenu')]]
@@ -18255,7 +18972,6 @@ def inc_open(kind, cur=None, mode=None):
             save_state()
         i['ev'].append([time.time(), INC_TITLE[kind]])
         add_event(INC_TITLE[kind] + (f' ({cur})' if cur else ''))
-    mail_async('dead', plain(inc_text(i)))
     threading.Thread(target=inc_run, daemon=True).start()
     return i
 
@@ -18417,7 +19133,7 @@ def inc_close():
             state.pop('inc', None)
             save_state()
         add_event(f'Сбой закрыт за {dur}: {i.get("cause") or "?"}')
-        notify('dead', text, keep=False)
+        notify('dead', text, keep=False, auto=not i.get('loud') and i['end'] - i['ts'] < INC_QUIET)
     except Exception:
         log('закрытие сбоя:', traceback.format_exc())
         with lock:
@@ -18780,6 +19496,7 @@ def main():
     threading.Thread(target=svcmon_loop, daemon=True).start()
     threading.Thread(target=block_loop, daemon=True).start()
     threading.Thread(target=node_bk_loop, daemon=True).start()
+    threading.Thread(target=exam_loop, daemon=True).start()
     threading.Thread(target=awg_heal_loop, daemon=True).start()
     threading.Thread(target=panel_loop, daemon=True).start()
     wd_setup()

@@ -87,7 +87,8 @@ B.servers = lambda: [dict(x) for x in fake]
 c = B.svc_candidates(B.vpn(), 'VL0')
 assert c[0] == 'AT1' and 'OTH' in c[:3] and len(c) <= 8, c
 
-# --- массовый отказ протокола ---
+# --- массовый отказ протокола (есть запасной → в тихом режиме только журнал; здесь проверяем сами тексты) ---
+B.state['quiet'] = False
 n = len(sent)
 for x in fake:
     if x['type'] == 'Vless':

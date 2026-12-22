@@ -22,6 +22,9 @@ orig = B.wg_write
 B.wg_write = lambda: (_ for _ in ()).throw(RuntimeError('wg syncconf: boom'))
 B.peers_tick({pub: {'tx': 200, 'rx': 0}})            # лимит 150 исчерпан → выключить, но применить не вышло
 assert not p['enabled'] and B.apply_rt['pending']
+assert not any('не применились' in x[1].get('text', '') for x in sent[n:]), 'сообщил после первой же осечки'
+B.apply_rt.update({'try': 0, 'since': time.time() - 300})            # повтор через 5 минут — снова не вышло
+B.peers_tick({pub: {'tx': 200, 'rx': 0}})
 assert any('не применились' in x[1].get('text', '') for x in sent[n:]), [x[1].get('text','')[:80] for x in sent[n:]]
 B.wg_write = orig
 B.apply_rt['try'] = 0
