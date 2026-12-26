@@ -73,7 +73,7 @@ Notifications arrive by themselves: "⚠️ Server X blocks Telegram — switche
 - **"why did it go down"**: one hour of load history (CPU, RAM, temperature) on the gateway and own VPSes, reports
   after unclean shutdowns, out-of-memory kills and mihomo/Xray crash loops;
 - **hang watchdog** for the bot (systemd) and a **notification queue** for when Telegram was unreachable;
-- **screen styles** per admin: plain, "📰 Herald" (a newspaper front page as a Telegram widget) and "🧾 Receipt";
+- **screen styles** per admin: plain and "🧾 Receipt" (a Telegram widget);
 - **self-diagnostics**: stability of the current server, access to Telegram and YouTube, mihomo stalls;
 - **self-healing**: switching to a working server without ping-pong, restarting a stalled mihomo,
   manual server choice with an expiry;

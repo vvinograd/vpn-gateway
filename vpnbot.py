@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.12'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.13.3'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
@@ -516,7 +516,7 @@ def btn(text, data):
 # В чате всегда одно «живое» меню. Ответы на ввод и новые экраны заменяют его (старое удаляется),
 # сообщения админа удаляются после обработки, файлы и уведомления — по таймеру.
 CTX = threading.local()          # чат, для которого сейчас обрабатывается нажатие или сообщение
-ui = {'menu': {}, 'msgs': {}, 'del': [], 'wid': {}, 'issue': 0}   # wid: сообщения-виджеты «Вестника»
+ui = {'menu': {}, 'msgs': {}, 'del': [], 'wid': {}, 'issue': 0}   # wid: сообщения-виджеты
 ui_lock = threading.Lock()
 
 
@@ -1870,6 +1870,7 @@ def flap_hit(now=None):
         f = [t for t in state.get('flaps') or [] if now - t < FLAP_WIN] + [now]
         state['flaps'] = f
         save_state()
+    box_later('sw', 'сервер сменился сам')
     if len(f) < FLAP_MAX or now - state.get('flap_told', 0) < 86400:
         return
     with lock:
@@ -2437,6 +2438,9 @@ def scr_diag(uid, note=''):
     if bad:
         kb.append([btn('🧹 Забыть плохие серверы', 'diag:forget')])
     kb.append([btn('🩺 Что случалось', 'inc'), btn('🧪 Проверить всё', 'inc:now')])
+    kb.append([btn('📸 Чёрный ящик', 'box'), btn('📈 За 7 дней', 'wk7')])
+    if is_owner(uid):
+        kb.append([btn('📤 Собрать диагностику', 'box:exp')])
     kb.append([btn('🎓 Самоэкзамен: проверить как клиент', 'exm')])
     kb.append([btn('📡 Монитор сервисов и шторм', 'svm'), btn('🚧 Сторож блокировок', 'blk')])
     kb.append([btn('🔄 Обновить', 'diag'), btn('⬅️ Управление', 'manage')])
@@ -4739,7 +4743,7 @@ def scr_settings(uid, note=''):
         kb.append([btn('💾 Резервные копии', 'bk')])
         kb.append([btn('🏢 Шлюзы: несколько серверов в одном боте', 'gw:set')])
         kb.append([btn('🌐 Веб-панель' + (' 🟢' if panel_ready() else ''), 'pnl')])
-    kb.append([btn(f'🎨 Вид экранов: {STYLES.get((state["admins"].get(str(uid)) or {}).get("style", "plain"))[0]}',
+    kb.append([btn(f'🎨 Вид экранов: {STYLES.get((state["admins"].get(str(uid)) or {}).get("style"), STYLES["plain"])[0]}',
                    'sty')])
     kb.append([btn('🧹 Чистый чат', 'cl')])
     kb.append([btn('🏠 Меню', 'menu')])
@@ -5247,7 +5251,10 @@ def hist_loop():
     while True:
         try:
             hist_tick()
+            week_tick()
             n += 1
+            if n % 20 == 0:
+                week_save()
             if n % 4 == 0:
                 hist_save()
                 oom_tick()
@@ -12735,6 +12742,7 @@ def exam_night():
     if not rec:
         return False
     if not rec['ok']:
+        box_later('exam', 'самоэкзамен не пройден: ' + plain(rec['text']))
         time.sleep(600)                             # короткий обрыв у провайдера — не повод будить
         again = exam_run(night=True)
         rec = again or rec
@@ -12836,13 +12844,513 @@ def handle_exm(uid, data, chat, mid):
     return scr_exam(uid)
 
 
-SCREENS = {'exm': scr_exam, 'ntl': scr_quiet, 'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
+# ---------------- чёрный ящик, неделя цифрами, файл для диагностики ----------------
+# При сбое сохраняем снимок: через полчаса журнал уже затёрт (а на части серверов он живёт только в памяти).
+# Кто куда ходил, сюда не попадает: адреса сайтов и клиентов вырезаются ДО записи на диск.
+BOX_DIR = '/var/lib/vpnbot/box'
+BOX_KEEP = 20
+BOX_GAP = 1800                     # снимки не-сбоев (переключение, экзамен) — не чаще раза в полчаса
+BOX_LOG_MIN = 10
+BOX_KIND = {'inc': '🔴 сбой', 'sw': '🔁 смена сервера', 'exam': '🎓 экзамен', 'man': '📸 вручную'}
+box_rt = {'ts': {}, 'lock': threading.Lock()}
+WEEK_FILE = '/var/lib/vpnbot/week.json'
+WEEK_H = 168
+WEEK = {'h': {}, 's': {}}
+
+SCRUB_KEY = re.compile(r'pass|pw$|psk|priv|token|secret|uuid|key|^pub|url|^sid$|code|login|^user$|csrf|hash|salt', re.I)
+SCRUB_KEEP_IP = ('77.88.8.8', '77.88.8.1', '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '0.0.0.0')
+SCRUB_FILE = re.compile(r'\.(service|target|timer|socket|slice|mount|conf|yaml|json|rsc|py|log)$', re.I)
+SCRUB_DOM = re.compile(r'(?<![\w@.-])\*?\.?(?:[\w-]+\.)+(?:[a-z][a-z0-9-]{1,30}|рф|рус|москва|дети|сайт|онлайн)\b\.?', re.I)
+
+
+def scrub_secrets():
+    """Все значения из состояния и настроек бота, похожие на пароли, ключи и ссылки."""
+    out = set()
+
+    def walk(x, hot=0):
+        if isinstance(x, dict):
+            for k, v_ in x.items():
+                k = str(k) if re.fullmatch(r'\w{1,24}', str(k)) else ''       # не имя поля, а ключ клиента или имя
+                walk(v_, max(hot, 2 if re.search(r'pass|pw$|psk|token|secret', k, re.I) else
+                             1 if SCRUB_KEY.search(k) else 0))
+        elif isinstance(x, (list, tuple)):
+            for v_ in x:
+                walk(v_, hot)
+        elif hot and isinstance(x, str) and len(x) >= 6 and (hot == 2 or not re.fullmatch(r'[a-z@_.-]+', x)):
+            out.add(x)                              # обычное слово («mihomo») под безобидным ключом не трогаем
+    with lock:
+        walk(state)
+        walk(ENV)
+    return out
+
+
+def scrub_maker():
+    """→ функция, которая вырезает из текста пароли, ключи, сайты, адреса и имена людей."""
+    secrets_ = sorted(scrub_secrets(), key=len, reverse=True)
+    try:
+        srv = [p['name'] for p in servers()]
+    except Exception:
+        srv = []
+    srv = sorted({n for n in srv + list(state.get('srvq') or {}) + list(WEEK['s'])
+                  if len(n) >= 3 and not re.search(r'\d+\.\d+\.\d+\.\d+', n)}, key=len, reverse=True)
+    names = {}
+    # удалённых клиентов в базе уже нет, а в журнале событий имена остались
+    for _, x in list(state.get('events') or []) + list(state.get('quiet_log') or []):
+        for r in (r'(?:клиент\w*|доступа|лимит|конфиг|ключ|mikrotik) «([^»]+)»',
+                  r'(?:пропала связь|связь восстановлена): (.+)$', r'^(.+?): (?:пинг в туннеле|рукопожатие есть)'):
+            for nm in re.findall(r, str(x), re.I | re.M):
+                names[nm.strip()] = 'бывший клиент'
+    try:
+        for n, p in enumerate(wg_state()['peers'].values(), 1):
+            names[p['name']] = f'клиент-{n}'
+    except Exception:
+        pass
+    for a in state.get('admins', {}).values():
+        names[str(a.get('name') or '')] = 'админ'
+    ids = [str(x) for x in list(state.get('admins', {})) + [OWNER] if len(str(x)) >= 6]
+    word = lambda items: re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(x) for x in items) + r')(?!\w)', re.I)
+    names = {k.lower(): v_ for k, v_ in names.items() if len(k) >= 2}
+    r_srv = word(srv) if srv else None
+    r_nm = word(sorted(names, key=len, reverse=True)) if names else None
+    r_id = word(ids) if ids else None
+
+    def ip(m):
+        a = m.group(0)
+        return a if a in SCRUB_KEEP_IP or a.startswith('127.') else '.'.join(a.split('.')[:2]) + '.x.x'
+
+    def scrub(t):
+        t = str(t)
+        for s in secrets_:
+            if s in t:
+                t = t.replace(s, '<скрыто>')
+        t = re.sub(r'\b[a-z][a-z0-9+.-]*://[^\s"\'<>]+', '<ссылка>', t, flags=re.I)
+        t = re.sub(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<скрыто>', t, flags=re.I)
+        t = re.sub(r'\b\d{8,}:[\w-]{30,}', '<скрыто>', t)
+        t = re.sub(r'(?<![\w+/=-])[A-Za-z0-9+/_-]{40,}={0,2}(?![\w+/=-])', '<скрыто>', t)
+        t = re.sub(r'\(match [^)]*\)', '', t)                    # правило называет сайт: DomainSuffix/youtube.com
+        t = re.sub(r'\S+ --> \S+', 'клиент → сайт', t)
+        t = re.sub(r'\blookup \S+', 'lookup <сайт>:', t)
+        t = re.sub(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<почта>', t)
+        keep = []
+        if r_srv:                                               # названия серверов оставляем: без них снимок бесполезен
+            t = r_srv.sub(lambda m: (keep.append(m.group(0)), f'\x00{len(keep) - 1}\x00')[1], t)
+        if r_nm:
+            t = r_nm.sub(lambda m: names[m.group(0).lower()], t)
+        if r_id:
+            t = r_id.sub('<id>', t)
+        t = re.sub(r'\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b', '<mac>', t, flags=re.I)
+        t = re.sub(r'(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])', ip, t)
+        t = re.sub(r'(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]{6,}(?!\w)',
+                   lambda m: m.group(0) if re.fullmatch(r'\d\d:\d\d:\d\d', m.group(0)) else '<ipv6>', t, flags=re.I)
+        t = SCRUB_DOM.sub(lambda m: m.group(0) if SCRUB_FILE.search(m.group(0)) else '<сайт>', t)
+        return re.sub('\x00(\\d+)\x00', lambda m: keep[int(m.group(1))], t)
+    return scrub
+
+
+def box_journal(scrub, minutes=BOX_LOG_MIN):
+    """Ошибки mihomo за последние минуты без адресов, одинаковые сложены: ['42× [TCP] dial PROXY … i/o timeout']."""
+    try:
+        out = run(['journalctl', '-u', 'mihomo', '--since', f'-{minutes}min', '-n', '20000', '--no-pager', '-o', 'cat'],
+                  20).stdout
+    except Exception as e:
+        return [f'журнал не прочитан: {scrub(e)}']
+    raw, cnt = {}, {}
+    for line in out.splitlines():
+        if 'level=info' in line or 'level=debug' in line or not line.strip():
+            continue
+        m = re.search(r'level=(\w+) msg="?(.*?)"?\s*$', line)
+        t = f'{m.group(1)}: {m.group(2)}' if m else line
+        t = re.sub(r':(?:3[2-9]|[4-6]\d)\d{3}\b', ':*', t)          # случайный порт делает одинаковые строки разными
+        raw[t] = raw.get(t, 0) + 1
+    for t, n in list(raw.items())[:4000]:
+        t = scrub(t)[:300]
+        cnt[t] = cnt.get(t, 0) + n
+    return [f'{n}× {t}' for t, n in sorted(cnt.items(), key=lambda x: -x[1])[:25]]
+
+
+def box_kernel(scrub, minutes=BOX_LOG_MIN):
+    try:
+        out = run(['journalctl', '-k', '-p', 'warning', '--since', f'-{minutes}min', '--no-pager', '-o', 'cat'],
+                  15).stdout
+    except Exception:
+        return []
+    return [scrub(x)[:200] for x in out.splitlines() if x.strip() and 'UFW' not in x and ' SRC=' not in x][-15:]
+
+
+def tcp_ms(host, port, timeout=3):
+    t0 = time.time()
+    try:
+        socket.create_connection((host, int(port)), timeout).close()
+        return max(int((time.time() - t0) * 1000), 1)
+    except OSError:
+        return 0
+
+
+def box_net():
+    """Кто отвечает прямо сейчас: контрольные адреса и порты серверов (до 12)."""
+    import concurrent.futures as cf
+    try:
+        lst = servers()
+    except Exception:
+        lst = []
+    q_ = state.get('srvq') or {}
+    lst = sorted(lst, key=lambda p: p['name'] not in q_)[:12]
+    ref = [('Яндекс', '77.88.8.8', 53), ('Cloudflare', '1.1.1.1', 443), ('Google', '8.8.8.8', 443)]
+
+    def srv(p):
+        ep = server_ep(p['name'])
+        return tcp_ms(*ep) if ep and ep[0] else None
+    with cf.ThreadPoolExecutor(8) as ex:
+        a, b = list(ex.map(lambda r: tcp_ms(r[1], r[2]), ref)), list(ex.map(srv, lst))
+    return ({r[0]: x for r, x in zip(ref, a)},
+            [{'n': p['name'], 'tcp': x, 'd': [int(y.get('delay') or 0) for y in (p.get('history') or [])[-10:]]}
+             for p, x in zip(lst, b)])
+
+
+def box_make(kind, why='', bid=None):
+    """Собрать снимок (всё уже без личного) — 3–6 секунд."""
+    scrub, now = scrub_maker(), time.time()
+    b = {'id': bid or int(now), 'ts': now, 'kind': kind, 'why': scrub(why), 'ver': BOT_VERSION}
+    b['log'] = box_journal(scrub)                   # первым: журнал mihomo может затереться перезапуском
+    b['kern'] = box_kernel(scrub)
+    try:
+        b['mode'], b['cur'] = mode_and_current()
+    except Exception:
+        b['mode'], b['cur'] = None, None
+    b['svc'] = {}
+    for u in ('mihomo', 'wg-quick@wg0') + ((AWG_UNIT,) if awg_on() else ()):
+        s = svc_show(u)
+        b['svc'][u] = f'{s.get("ActiveState", "?")}/{s.get("SubState", "?")}, перезапусков {s.get("NRestarts", "?")}'
+    try:
+        b['net'], b['srv'] = box_net()
+    except Exception as e:
+        b['net'], b['srv'] = {}, []
+        log('снимок, связь:', e)
+    b['hist'] = [[int(x['t'] - now), x.get('c'), x.get('m')] for x in HIST if now - x['t'] <= 660]
+    b['top'] = scrub(plain(top_cpu(5)).strip())
+    w = tun_queue()
+    b['tunq'] = f'{w[0]}/{w[1]}' if w else None
+    return b
+
+
+def box_path(bid):
+    return os.path.join(BOX_DIR, f'{int(bid)}.json')
+
+
+def box_write(b):
+    os.makedirs(BOX_DIR, mode=0o700, exist_ok=True)
+    p = box_path(b['id'])
+    fd = os.open(p + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(b, f, ensure_ascii=False)
+    os.replace(p + '.tmp', p)
+    for x in box_ids()[BOX_KEEP:]:
+        try:
+            os.unlink(box_path(x))
+        except OSError:
+            pass
+
+
+def box_ids():
+    try:
+        return sorted((int(x[:-5]) for x in os.listdir(BOX_DIR) if re.fullmatch(r'\d+\.json', x)), reverse=True)
+    except OSError:
+        return []
+
+
+def box_read(bid):
+    try:
+        return json.load(open(box_path(bid), encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def box_save(kind, why='', bid=None):
+    try:
+        with box_rt['lock']:
+            b = box_make(kind, why, bid)
+            box_write(b)
+        return b
+    except Exception:
+        log('снимок сбоя:', traceback.format_exc())
+
+
+def box_later(kind, why=''):
+    """Снимок в фоне; частые однотипные пропускаем."""
+    now = time.time()
+    if now - box_rt['ts'].get(kind, 0) < BOX_GAP or inc():
+        return
+    box_rt['ts'][kind] = now
+    threading.Thread(target=box_save, args=(kind, why), daemon=True).start()
+
+
+def box_inc_run(i):
+    """Сбой: сначала снимок (не дольше 8 с), потом проверка и починка — после перезапуска mihomo снимать уже нечего."""
+    t = threading.Thread(target=box_save, args=('inc', INC_TITLE.get(i['kind'], 'сбой'), i['id']), daemon=True)
+    t.start()
+    try:
+        if not i.get('cards'):
+            inc_cards(i)                            # «проверяю…» — сразу, снимок её не задерживает
+    except Exception:
+        log('карточка сбоя:', traceback.format_exc())
+    t.join(8)
+    inc_run()
+
+
+def box_inc_end(rec):
+    """Сбой закрыт — дописываем в снимок, что нашли и чем кончилось."""
+    try:
+        with box_rt['lock']:
+            b = box_read(rec['id'])
+            if not b:
+                return
+            scrub = scrub_maker()
+            b['end'], b['cause'], b['why2'], b['how'] = rec.get('end'), scrub(rec.get('cause') or ''), \
+                scrub(rec.get('why') or ''), scrub(rec.get('how') or '')
+            b['layers'] = [[x['k'], x['ok'], scrub(x['t'])] for x in rec.get('layers') or []]
+            b['ev'] = [[t, scrub(x)] for t, x in rec.get('ev') or []]
+            box_write(b)
+    except Exception:
+        log('снимок сбоя, итог:', traceback.format_exc())
+
+
+def box_text(b, full=False):
+    """Снимок обычным текстом (без разметки)."""
+    ms = lambda x: '—' if x is None else f'{x} мс' if x else 'НЕТ'
+    L = [f'{BOX_KIND.get(b["kind"], b["kind"])} · {time.strftime("%d.%m %H:%M:%S", time.localtime(b["ts"]))} · '
+         f'версия {b.get("ver")}', b.get('why') or '']
+    if b.get('cause'):
+        L += [f'Причина: {b["cause"]}. {b.get("why2") or ""}'.strip(), f'Восстановилось: {b.get("how")}'
+              + (f', за {fmt_dur(max(int(b["end"] - b["ts"]), 1))}' if b.get('end') else '')]
+    L += ['', f'Сервер: {b.get("cur") or "mihomo не отвечал"}']
+    L.append('Связь: ' + ', '.join(f'{k} {ms(x)}' for k, x in (b.get('net') or {}).items()))
+    if b.get('srv'):
+        L.append('Серверы (порт открывается за · последние замеры VPN):')
+        L += [f'  {x["n"]}: {ms(x["tcp"])} · ' + (' '.join(str(d or '✗') for d in x['d']) or 'нет замеров')
+              for x in b['srv']]
+    L.append('Службы: ' + '; '.join(f'{k} {x}' for k, x in (b.get('svc') or {}).items()))
+    c, m = [x[1] for x in b.get('hist') or [] if x[1] is not None], [x[2] for x in b.get('hist') or [] if x[2] is not None]
+    if c or m:
+        L.append('За 10 минут: ' + ', '.join(([f'процессор {min(c)}–{max(c)}%'] if c else [])
+                                             + ([f'память {min(m)}–{max(m)}%'] if m else [])))
+    if b.get('top'):
+        L.append(b['top'])
+    if b.get('tunq'):
+        L.append(f'Очередь TUN: {b["tunq"]}')
+    lg = b.get('log') or []
+    L += ['', 'Ошибки mihomo за 10 минут:'] + ([f'  {x}' for x in (lg if full else lg[:6])] or ['  нет'])
+    if b.get('kern'):
+        L += ['Ядро:'] + [f'  {x}' for x in (b['kern'] if full else b['kern'][-3:])]
+    if full and b.get('layers'):
+        L += ['Проверка слоёв:'] + [f'  {"✅" if ok else "❌" if ok is False else "▫️"} {LAYER_RU.get(k, k)}: {t}'
+                                    for k, ok, t in b['layers']]
+    if full and b.get('ev'):
+        L += ['Ход событий:'] + [f'  {time.strftime("%H:%M:%S", time.localtime(t))} {x}' for t, x in b['ev']]
+    return '\n'.join(L)
+
+
+# --- неделя цифрами ---
+def week_load():
+    try:
+        w = json.load(open(WEEK_FILE))
+        WEEK['h'], WEEK['s'] = dict(w['h']), dict(w['s'])
+    except Exception:
+        pass
+
+
+def week_tick(now=None):
+    """Раз в 30 с: процессор и память — в текущий час, качество серверов — из суточных замеров."""
+    now = now or time.time()
+    hour = int(now // 3600)
+    x = HIST[-1] if HIST else {}
+    r = WEEK['h'].setdefault(str(hour), {'n': 0, 'c': 0, 'C': 0, 'm': 0})
+    if x.get('c') is not None:
+        r['n'], r['c'], r['C'] = r['n'] + 1, r['c'] + x['c'], max(r['C'], x['c'])
+    r['m'] = max(r['m'], x.get('m') or 0)
+    with lock:
+        cur = {n: {k: list(b) for k, b in (q_.get('h') or {}).items()} for n, q_ in (state.get('srvq') or {}).items()}
+    for n, hs in cur.items():
+        WEEK['s'].setdefault(n, {}).update(hs)
+    WEEK['h'] = {k: b for k, b in WEEK['h'].items() if hour - int(k) < WEEK_H}
+    WEEK['s'] = {n: hs for n, hs in ((n, {k: b for k, b in hs.items() if hour - int(k) < WEEK_H})
+                                     for n, hs in WEEK['s'].items()) if hs}
+
+
+def week_save():
+    try:
+        with open(WEEK_FILE + '.tmp', 'w') as f:
+            json.dump(WEEK, f)
+        os.replace(WEEK_FILE + '.tmp', WEEK_FILE)
+    except Exception as e:
+        log('история за неделю:', e)
+
+
+def week_bad_hours(hs):
+    """«чаще всего 18–21 ч» — если сбои сервера собраны в одной части суток, иначе ''."""
+    w = {}
+    for k, b in hs.items():
+        z = w.setdefault(time.localtime(int(k) * 3600).tm_hour // 3, [0, 0, set()])
+        z[0] += b[0]
+        z[1] += b[1]
+        if b[1]:
+            z[2].add(time.strftime('%d', time.localtime(int(k) * 3600)))
+    n, f = sum(z[0] for z in w.values()), sum(z[1] for z in w.values())
+    if f < 10 or len(w) < 6:
+        return ''
+    k, z = max(w.items(), key=lambda x: x[1][1] / max(x[1][0], 1))
+    # один плохой вечер — ещё не закономерность: нужно хотя бы три разных дня
+    return f'чаще всего {k * 3}–{k * 3 + 3} ч' if len(z[2]) >= 3 and z[1] / z[0] >= 2 * f / n else ''
+
+
+def week_lines():
+    wd = ('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')
+    days, L = {}, []
+    for k, r in sorted(WEEK['h'].items(), key=lambda x: int(x[0])):
+        t = time.localtime(int(k) * 3600)
+        days.setdefault(time.strftime('%Y%m%d', t), [wd[t.tm_wday], t.tm_mday, [], []])[2].append(r)
+    L.append('Процессор и память (в среднем / пик):')
+    for _, (d, md, rs, _x) in days.items():
+        n = sum(r['n'] for r in rs)
+        L.append(f'  {d} {md:02d}: ' + (f'процессор {sum(r["c"] for r in rs) / n:.0f} / {max(r["C"] for r in rs)}%, '
+                                       if n else '') + f'память до {max(r["m"] for r in rs)}%')
+    if not days:
+        L.append('  данных ещё нет')
+    L += ['', 'Серверы, доля неудачных проверок по дням:']
+    rows = []
+    for name, hs in WEEK['s'].items():
+        n, f = sum(b[0] for b in hs.values()), sum(b[1] for b in hs.values())
+        if n < SRVQ_MIN:
+            continue
+        dd = {}
+        for k, b in hs.items():
+            t = time.localtime(int(k) * 3600)
+            z = dd.setdefault((time.strftime('%Y%m%d', t), wd[t.tm_wday]), [0, 0])
+            z[0] += b[0]
+            z[1] += b[1]
+        ok = sum(b[2] for b in hs.values()) / (n - f) if n > f else 0
+        bad = week_bad_hours(hs)
+        rows.append((f / n, f'{name}: {100 * f / n:.1f}%' + (f', {ok:.0f} мс' if ok else '') + (f', {bad}' if bad else '')
+                     + '\n    ' + ' · '.join(f'{k[1]} {100 * b / max(a, 1):.0f}' for k, (a, b) in sorted(dd.items()))))
+    L += [f'  {t}' for _, t in sorted(rows)[:15]] or ['  данных ещё мало']
+    if len(rows) > 15:
+        L.append(f'  …и ещё {len(rows) - 15}')
+    return L
+
+
+def scr_week(uid):
+    text = '📈 <b>За 7 дней</b>\n\n' + h('\n'.join(week_lines()))[:3500]
+    hrs = len(WEEK['h'])
+    if hrs < 48:
+        text += f'\n\nИстория копится с версии 2.13, пока {hrs} ч. Только цифры, без сайтов и клиентов.'
+    return text, [[btn('🔄 Обновить', 'wk7'), btn('⬅️ Самодиагностика', 'diag')]]
+
+
+# --- файл для диагностики ---
+def diag_file():
+    """Один текстовый файл обо всём, без паролей, ключей, сайтов и имён."""
+    v, when = vpn(), lambda t: time.strftime('%d.%m %H:%M', time.localtime(t))
+    S = [f'Диагностика шлюза, бот {BOT_VERSION}, {time.strftime("%d.%m.%Y %H:%M")}',
+         'Пароли, ключи, ссылки, сайты, почта и имена клиентов вырезаны, адреса сокращены.']
+
+    def part(title, fn):
+        try:
+            body = fn()
+        except Exception as e:
+            body = f'не собрать: {e}'
+        S.append(f'\n===== {title} =====\n{body if isinstance(body, str) else chr(10).join(body)}')
+
+    def common():
+        up, ps = uptime_s(), wg_state()['peers'].values()
+        la = run(['uname', '-r'], 5).stdout.strip()
+        try:
+            osn = re.search(r'PRETTY_NAME="?([^"\n]+)', open('/etc/os-release').read()).group(1)
+        except Exception:
+            osn = '?'
+        return [f'Система: {osn}, ядро {la}, ядер процессора {os.cpu_count()}, работает {fmt_dur(up) if up else "?"}',
+                f'mihomo {mihomo_version()}, TUN {tun_stack()}, режим {v.get("mode")}, роль: '
+                + ('ведомый' if LINK_MODE else 'главный или одиночный'),
+                f'Клиентов: {len(ps)}, включено {sum(1 for p in ps if p["enabled"])}; AmneziaWG '
+                f'{"есть" if awg_on() else "нет"}; VLESS {"есть" if (state.get("vless") or {}).get("on") else "нет"}',
+                f'Процессор: {cpu_line() or "мало данных"}; {hist_summary()}']
+    part('Общее', common)
+    part('Прямо сейчас', lambda: box_text(box_make('man', 'снимок при сборе файла'), True))
+    part('Серверы за сутки', lambda: [f'{n}: {srv_quality(n)}' for n in state.get('srvq') or {}] or 'нет данных')
+    part('За 7 дней', week_lines)
+    e = state.get('exam')
+    part('Самоэкзамен', lambda: f'{when(e["ts"])}: {plain(e["text"])}\nДо починки: {plain(e.get("first") or "—")}\n'
+                                f'Действия: {"; ".join(e.get("acts") or []) or "—"}' if e else 'не проводился')
+    part('События', lambda: [f'{when(t)} {x}' for t, x in state['events'][-60:]] or 'нет')
+    part('Починил сам', lambda: [f'{when(t)} ' + re.sub(r'\s*\n+\s*', ' · ', x)
+                                 for t, x in (state.get('quiet_log') or [])[-40:]] or 'ничего')
+    part('Последние сбои', lambda: [f'{when(r["ts"])} · {fmt_dur(max(int((r.get("end") or r["ts"]) - r["ts"]), 1))} · '
+                                    f'{r.get("cause") or "?"} · {r.get("how") or ""}'
+                                    for r in state.get('inc_hist') or []] or 'не было')
+    snaps = [b for b in map(box_read, box_ids()) if b]
+    part(f'Снимки ({len(snaps)})', lambda: '\n\n-----\n'.join(box_text(b, True) for b in snaps) or 'нет')
+    return scrub_maker()('\n'.join(S)) + '\n'
+
+
+def scr_box(uid, note=''):
+    lines = ['📸 <b>Чёрный ящик</b>', '',
+             'При сбое, смене сервера и проваленном экзамене бот сохраняет снимок: кто отвечал, службы, нагрузка, ошибки '
+             f'mihomo. Хранит {BOX_KEEP} последних. Сайты и клиенты не записываются.', '']
+    kb = []
+    for x in box_ids()[:10]:
+        b = box_read(x)
+        if b:
+            kb.append([btn(f'{time.strftime("%d.%m %H:%M", time.localtime(b["ts"]))} · {BOX_KIND.get(b["kind"], "?")}'
+                           f' · {b.get("cause") or b.get("why") or ""}'[:60], f'box:v{x}')])
+    if not kb:
+        lines.append('Снимков пока нет.')
+    if note:
+        lines += ['', note]
+    kb.append([btn('📸 Снять сейчас', 'box:go')])
+    if is_owner(uid):
+        kb.append([btn('📤 Собрать диагностику', 'box:exp')])
+    kb.append([btn('⬅️ Самодиагностика', 'diag'), btn('🏠 Меню', 'menu')])
+    return '\n'.join(lines), kb
+
+
+def handle_box(uid, data, chat, mid):
+    act = data.split(':', 1)[1]
+    if act.startswith('v'):
+        b = box_read(act[1:]) if act[1:].isdigit() else None
+        if not b:
+            return scr_box(uid, 'Этого снимка уже нет.')
+        return f'<pre>{h(box_text(b)[:3300])}</pre>', [[btn('⬅️ Чёрный ящик', 'box'), btn('🏠 Меню', 'menu')]]
+    if act == 'go':
+        def job():
+            b = box_save('man', 'снято кнопкой')
+            edit(chat, mid, *(handle_box(uid, f'box:v{b["id"]}', chat, mid) if b else
+                              scr_box(uid, '⚠️ Снять не вышло, причина в журнале бота.')))
+        edit(chat, mid, '📸 Снимаю, до 10 секунд…')
+        threading.Thread(target=job, daemon=True).start()
+        return None
+    if act == 'exp' and is_owner(uid):
+        def job():
+            try:
+                body = diag_file().encode()
+                r = tg_file('sendDocument', chat, 'document', time.strftime('diag-%Y%m%d-%H%M.txt'), body,
+                            '📤 Диагностика шлюза. Пароли, ключи, сайты и имена клиентов вырезаны, названия серверов '
+                            'остались. Перед отправкой можно открыть и проглядеть.')
+                note_ = '✅ Файл отправлен.' if r else '⚠️ Файл собран, но отправить его не вышло.'
+            except Exception:
+                log('файл диагностики:', traceback.format_exc())
+                note_ = '⚠️ Собрать не вышло, причина в журнале бота.'
+            edit(chat, mid, *scr_box(uid, note_))
+        edit(chat, mid, '📤 Собираю диагностику, до 20 секунд…')
+        threading.Thread(target=job, daemon=True).start()
+        return None
+    return scr_box(uid)
+
+
+SCREENS = {'box': scr_box, 'wk7': scr_week, 'exm': scr_exam, 'ntl': scr_quiet, 'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
            'manage': scr_manage, 'notif': scr_notif, 'admins': scr_admins, 'log': scr_log,
            'set': scr_settings, 'em': scr_email, 'subs': scr_subs, 'srv': scr_srv,
            'srvthr': scr_srv_thr, 'vs': scr_vs, 'os': scr_os, 'bk': scr_bk, 'cl': scr_clean, 'wg': scr_wg, 'wgep': scr_wg_ep, 'wgstat': scr_wg_stat, 'swr': scr_sw_route, 'swl': scr_sw_list, 'diag': scr_diag, 'swe': scr_sw_exc, 'svs': scr_svc, 'sw': scr_sw, 'sws': scr_sw_srv, 'swp': scr_sw_prio,
            'swi': lambda uid: scr_sw_choice(uid, 'i'), 'swt': lambda uid: scr_sw_choice(uid, 't')}
 # клиентами WireGuard управляют все админы; общие настройки шлюза — только владелец
-OWNER_ONLY = ('blk:w', 'blk:e', 'prt', 'wgmm', 'svm:t', 'svm:storm', 'zt:', 'diag:set:', 'diag:auto', 'vs', 'os', 'bk', 'svc:', 'svcs:', 'admins', 'em', 'adm:', 'wgep',
+OWNER_ONLY = ('box:exp', 'blk:w', 'blk:e', 'prt', 'wgmm', 'svm:t', 'svm:storm', 'zt:', 'diag:set:', 'diag:auto', 'vs', 'os', 'bk', 'svc:', 'svcs:', 'admins', 'em', 'adm:', 'wgep',
               'upd:', 'subs', 'sub:', 'srvthr', 'srvt:', 'srvclean', 'pnl')
 
 # ---------------- живые экраны: открытый экран (кроме главного меню) обновляется раз в 3 секунды ----------------
@@ -14094,8 +14602,8 @@ def handle_callback(cq):
             text, kb = handle_blk(uid, data, chat, mid)
         elif data.startswith('pnl:'):
             text, kb = handle_pnl(uid, data, chat, mid)
-        elif data.startswith('exm:'):
-            res = handle_exm(uid, data, chat, mid)
+        elif data.startswith(('exm:', 'box:')):
+            res = (handle_exm if data[0] == 'e' else handle_box)(uid, data, chat, mid)
             if res is None:
                 return
             text, kb = res
@@ -14193,7 +14701,7 @@ def handle_callback(cq):
     except Exception as e:
         log(traceback.format_exc())
         text, kb = f'⚠️ <b>Ошибка</b>\n<code>{h(str(e))[:300]}</code>', kb_back()
-    _, mid = put_screen(chat, mid, text, kb)      # mid меняется, если экран переехал (текст ⇄ «Вестник»)
+    _, mid = put_screen(chat, mid, text, kb)      # mid меняется, если экран переехал (текст ⇄ виджет)
     if shown:
         live_start(chat, mid, uid, data, (text, kb))
 
@@ -14722,7 +15230,12 @@ def vs_xray_update(vid, tag=None, say=None):
     except VsError:
         pass
     say('Ставлю новую версию Xray…')
-    data = vs_call(vs, 'update', {'XRAY_VERSION': tag} if tag else None, timeout=600)
+    try:
+        data = vs_call(vs, 'update', {'XRAY_VERSION': tag} if tag else None, timeout=600)
+    except VsError as e:
+        if tag and 'не прошёл самопроверку' in str(e):       # сервер уже вернул прежнюю версию: не повторять каждую ночь
+            xray_mark_bad(tag, f'{x["host"]}: не прошёл самопроверку')
+        raise
     old, new = data.get('OLDVER') or '', data.get('VER') or ''
     with lock:
         x['vless'] = dict(x.get('vless') or {}, ver=new)
@@ -17962,18 +18475,16 @@ def startup_reports():
         notify('actions', f'✅ <b>Бот запущен</b> · версия {h(BOT_VERSION)}\nVPN-шлюз на связи.', auto=True)
 
 
-# ---------------- вид экранов: «Обычный», «Вестник», «Чек» ----------------
+# ---------------- вид экранов: «Обычный» и «Чек» ----------------
 # Каждый админ выбирает сам (⚙️ Настройки → 🎨 Вид экранов). Экраны статуса, серверов, WireGuard, сервера,
 # карточки сбоя и результата обновления, кроме текста, несут «выпуск» doc — общее описание:
 #   r — рубрика, h — заголовок, s — ok/warn/bad, l — заметка, w — строки [подпись, значение, ok/warn/bad], n — сноска.
-# «Вестник» (первая полоса газеты) и «Чек» (кассовый чек) — виджеты Telegram
+# «Чек» (кассовый чек) — виджет Telegram
 # (Bot API 10.4, sendWidget): HTML отправляется один раз, дальше бот меняет только данные (editMessageWidgetData,
 # без звука и пометки «изменено»). Telegram без виджетов покажет подпись — короткий заголовок. Не принял виджет —
 # этот админ получает обычный текст, а бот повторит попытку через 6 часов.
 STYLES = {'plain': ('📄 Обычный', 'текст с эмодзи — как было'),
-          'vestnik': ('📰 Вестник', 'первая полоса газеты: заголовок, заметка и колонки. Живая картинка в сообщении — '
-                                   'нужен свежий Telegram (с виджетами)'),
-          'check': ('🧾 Чек', 'кассовый чек: лента с зубчатым краем, строки с точками, итог внизу. Тоже живая '
+          'check': ('🧾 Чек', 'кассовый чек: лента с зубчатым краем, строки с точками, итог внизу. Живая '
                              'картинка в сообщении — нужен свежий Telegram')}
 WIDGET_RETRY = 6 * 3600
 
@@ -17984,7 +18495,7 @@ def widget_retry():
 
 
 class Styled(str):
-    """Текст экрана, к которому приложен «выпуск» для видов «Вестник» и «Чек»."""
+    """Текст экрана, к которому приложен «выпуск» для вида «Чек»."""
     doc = None
 
 
@@ -18048,40 +18559,7 @@ def widget_data(doc):
     return json.dumps(d, ensure_ascii=False, separators=(',', ':'))
 
 
-# Первая полоса «Вестника». Только обычные шрифты (serif/sans-serif/monospace): свои Telegram вырезает.
-VESTNIK_HTML = '''<!doctype html><meta charset="utf-8"><style>
-:root{--ink:#1b1814;--red:#a3241a;--ok:#1f6a3a;--warn:#9a6a00;--paper:#f6f1e6}
-*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.4 serif}
-.p{padding:12px 14px 12px}.m{text-align:center;border-bottom:3px double var(--ink);padding-bottom:5px}
-.m h1{margin:0;font:900 28px/1 serif;letter-spacing:.01em}
-.mt{display:flex;justify-content:space-between;gap:6px;border-top:1px solid var(--ink);margin-top:5px;padding-top:3px;
-font:11px/1.2 sans-serif;text-transform:uppercase;letter-spacing:.05em}
-.ld{padding:8px 0 7px;border-bottom:1px solid var(--ink)}
-.k{font:700 11px sans-serif;letter-spacing:.14em;text-transform:uppercase;color:var(--ok)}
-.bad .k{color:var(--red)}.warn .k{color:var(--warn)}
-h2{margin:3px 0 5px;font:900 23px/1.08 serif}p{margin:0}
-ul{list-style:none;margin:6px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));column-gap:16px}
-li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px dotted #b9b09f;padding:2px 0;font-size:14px}
-li span{color:#3a352d}li b{font:600 14px/1.3 serif;text-align:right}li b.n{font:600 13px monospace}
-li.bad b{color:var(--red)}li.warn b{color:var(--warn)}li.ok b{color:var(--ok)}
-.f{margin-top:8px;border-top:3px double var(--ink);padding-top:4px;font:12px/1.35 serif;color:#3a352d}
-</style><div class="p" id="a"><div class="m"><h1>Вестник шлюза</h1><div class="mt"><span id="g"></span><span id="d"></span>
-<span>№ <b id="i"></b></span></div></div><div class="ld" id="ld"><div class="k" id="r"></div><h2 id="h"></h2><p id="l"></p></div>
-<ul id="w"></ul><div class="f" id="n"></div></div><script>
-var T=window.TelegramWidget;function $(x){return document.getElementById(x)}
-function e(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!=null)n.textContent=x;return n}
-function draw(){var d={};try{d=JSON.parse((T&&T.chatData)||"{}")||{}}catch(_){}
-$("g").textContent=d.g||"";$("d").textContent=d.d||"";$("i").textContent=d.i||"1";
-$("ld").className="ld "+(d.s||"ok");$("r").textContent=d.r||"";$("h").textContent=d.h||"";$("l").textContent=d.l||"";
-var w=$("w");while(w.firstChild)w.removeChild(w.firstChild);(d.w||[]).forEach(function(x){var li=e("li",x[2]||"");
-li.appendChild(e("span","",x[0]));li.appendChild(e("b",String(x[1]).length<16?"n":"",x[1]));w.appendChild(li)});
-if(d.m){var li=e("li","");li.appendChild(e("span","","…и ещё "+d.m));w.appendChild(li)}
-var n=$("n");n.textContent=d.n||"";n.style.display=d.n?"":"none"}
-if(T&&T.onEvent)T.onEvent("chatDataChanged",draw);draw();if(T&&T.ready)T.ready();
-</script>'''
-
-
-# Кассовый чек. Тоже только обычные шрифты.
+# Кассовый чек. Только обычные шрифты (serif/sans-serif/monospace): свои Telegram вырезает.
 CHECK_HTML = '''<!doctype html><meta charset="utf-8"><style>
 *{box-sizing:border-box}body{margin:0;background:transparent;font:14px/1.35 monospace;color:#1d1d1b}
 .r{background:#fbfaf6;margin:6px auto 0;max-width:420px;padding:14px 16px 26px;position:relative;
@@ -18116,7 +18594,7 @@ $("tt").className="w tot "+(d.s||"ok");$("ts").textContent=S[d.s]||"";
 $("n").textContent=d.n||"";$("n").style.display=d.n?"":"none";$("i").textContent="ЧЕК № "+("0000"+(d.i||1)).slice(-5)}
 if(T&&T.onEvent)T.onEvent("chatDataChanged",draw);draw();if(T&&T.ready)T.ready();
 </script>'''
-WIDGET_TPL = {'vestnik': VESTNIK_HTML, 'check': CHECK_HTML}
+WIDGET_TPL = {'check': CHECK_HTML}
 
 
 def widget_caption(doc):
@@ -18124,12 +18602,12 @@ def widget_caption(doc):
 
 
 def is_widget(chat, mid):
-    """Вид виджета в сообщении ('vestnik'/'check') или None — если это обычный текст."""
+    """Вид виджета в сообщении ('check'; 'old' — убранный вид, заменится текстом) или None — обычный текст."""
     with ui_lock:
         v = (ui.setdefault('wid', {}).get(str(chat)) or {}).get(str(mid))
     if v is None:
         return None
-    return v.split('|', 1)[0] if '|' in v and v.split('|', 1)[0] in WIDGET_TPL else 'vestnik'
+    return v.split('|', 1)[0] if '|' in v and v.split('|', 1)[0] in WIDGET_TPL else 'old'
 
 
 def widget_kb(chat, mid):
@@ -18138,7 +18616,7 @@ def widget_kb(chat, mid):
     return v.split('|', 1)[1] if '|' in v else v
 
 
-def mark_widget(chat, mid, kb=None, on=True, tpl='vestnik'):
+def mark_widget(chat, mid, kb=None, on=True, tpl='check'):
     with ui_lock:
         w = ui.setdefault('wid', {}).setdefault(str(chat), {})
         if on:
@@ -18150,7 +18628,7 @@ def mark_widget(chat, mid, kb=None, on=True, tpl='vestnik'):
     ui_save()
 
 
-def send_widget(chat, doc, kb=None, timeout=20, tpl='vestnik'):
+def send_widget(chat, doc, kb=None, timeout=20, tpl='check'):
     with ui_lock:
         ui['issue'] = ui.get('issue', 0) + 1
     p = {'chat_id': chat, 'html': WIDGET_TPL[tpl], 'chat_data': widget_data(doc), 'caption': widget_caption(doc),
@@ -18164,12 +18642,12 @@ def send_widget(chat, doc, kb=None, timeout=20, tpl='vestnik'):
         if err[0] == 'sendWidget' and 'WIDGET_NOT_ALLOWED' in err[2]:
             # С 13.11.2026 Telegram не даёт обычным ботам слать виджеты (даже в личке). Пробуем раз в сутки.
             if tg_rt.get('widget_why') != 'banned':
-                log('Telegram запретил боту виджеты (INPUT_MEDIA_WIDGET_NOT_ALLOWED) — «Вестник» и «Чек» '
-                    'показываются текстом, повторная попытка через сутки')
+                log('Telegram запретил боту виджеты (INPUT_MEDIA_WIDGET_NOT_ALLOWED) — «Чек» '
+                    'показывается текстом, повторная попытка через сутки')
             tg_rt['widget_off'], tg_rt['widget_why'] = time.time(), 'banned'
         elif tg_reachable():
             tg_rt['widget_off'], tg_rt['widget_why'] = time.time(), 'error'
-            log('виджет не принят — «Вестник» и «Чек» временно показываются текстом:', err[2][:150])
+            log('виджет не принят — «Чек» временно показывается текстом:', err[2][:150])
         return None
     tg_rt.pop('widget_why', None)
     mark_widget(chat, r['message_id'], kb, tpl=tpl)
@@ -18233,6 +18711,7 @@ def replace_msg(chat, old, new):
 
 def scr_style(uid, note=''):
     cur = (state['admins'].get(str(uid)) or {}).get('style', 'plain')
+    cur = cur if cur in STYLES else 'plain'        # был выбран вид, которого больше нет
     lines = ['🎨 <b>Вид экранов</b>', '',
              'Статус, серверы, WireGuard, сервер, карточки сбоев и сообщения об обновлении можно смотреть по-разному. '
              'Выбор — только для вас, у других админов свой.', '']
@@ -18266,7 +18745,7 @@ def handle_style(uid, data):
         if k in WIDGET_TPL:
             tg_rt.pop('widget_off', None)    # выбрали заново — попробовать сразу
         add_event(f'{admin_name(uid)} выбрал вид экранов «{STYLES[k][0][2:]}»')
-    return scr_style(uid, f'Готово: {STYLES.get(k, ("?",))[0]}')
+    return scr_style(uid, f'Готово: {STYLES[k][0]}' if k in STYLES else 'Этого вида больше нет.')
 
 
 # ---------------- сбои: что сломалось, почему и как восстановилось ----------------
@@ -18972,7 +19451,7 @@ def inc_open(kind, cur=None, mode=None):
             save_state()
         i['ev'].append([time.time(), INC_TITLE[kind]])
         add_event(INC_TITLE[kind] + (f' ({cur})' if cur else ''))
-    threading.Thread(target=inc_run, daemon=True).start()
+    threading.Thread(target=box_inc_run, args=(i,), daemon=True).start()
     return i
 
 
@@ -19132,6 +19611,7 @@ def inc_close():
             del state['inc_hist'][INC_HIST_MAX:]
             state.pop('inc', None)
             save_state()
+        box_inc_end(rec)
         add_event(f'Сбой закрыт за {dur}: {i.get("cause") or "?"}')
         notify('dead', text, keep=False, auto=not i.get('loud') and i['end'] - i['ts'] < INC_QUIET)
     except Exception:
@@ -19203,7 +19683,8 @@ def scr_inc(uid, data=''):
         if r.get('ev'):
             lines += [''] + [f'<code>{time.strftime("%H:%M:%S", time.localtime(t))}</code> {h(x)}'
                              for t, x in r['ev']]
-        return '\n'.join(lines), [[btn('⬅️ Все сбои', 'inc'), btn('🏠 Меню', 'menu')]]
+        kb = [[btn('📸 Снимок в момент сбоя', f'box:v{int(r["id"])}')]] if r.get('id') in box_ids() else []
+        return '\n'.join(lines), kb + [[btn('⬅️ Все сбои', 'inc'), btn('🏠 Меню', 'menu')]]
     lines = ['🩺 <b>Что случалось</b>', '']
     i = inc()
     if i:
@@ -19445,6 +19926,7 @@ def main():
     global LINK_MODE, OWNER, GW_NAME
     hb_prev = hb_read()
     hist_load()
+    week_load()
     signal.signal(signal.SIGTERM, on_term)
     beat('watcher')
     threading.Thread(target=wd_loop, daemon=True).start()

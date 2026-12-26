@@ -146,13 +146,18 @@ restart_xray() {   # порт
 selftest() {   # порт маска
     local lp tp code=000 _ t=/tmp/vless-selftest.$$.json
     for lp in 10808 10818 10828 10838 10848; do busy "$lp" || break; done
-    cat >"$t" <<EOF
+    # Xray ≥ 26.12.22 выбросил старый вид («vnext»), а давние версии не знают нового — берём тот, что принимает Xray
+    local user="\"id\":\"$UUID\",\"flow\":\"xtls-rprx-vision\",\"encryption\":\"none\"" set
+    for set in "\"address\":\"127.0.0.1\",\"port\":$1,$user" \
+               "\"vnext\":[{\"address\":\"127.0.0.1\",\"port\":$1,\"users\":[{$user}]}]"; do
+        cat >"$t" <<EOF
 {"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":$lp,"protocol":"socks"}],
- "outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":$1,
- "users":[{"id":"$UUID","flow":"xtls-rprx-vision","encryption":"none"}]}]},
+ "outbounds":[{"protocol":"vless","settings":{$set},
  "streamSettings":{"network":"tcp","security":"reality","realitySettings":{
  "serverName":"$2","fingerprint":"chrome","publicKey":"$PUB","shortId":"$SID"}}}]}
 EOF
+        "$(xray_bin)" run -test -c "$t" >/dev/null 2>&1 && break
+    done
     "$(xray_bin)" run -c "$t" >/dev/null 2>&1 &
     tp=$!
     for _ in 1 2 3; do
