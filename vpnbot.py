@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.15.1'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.15.2'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
@@ -16668,11 +16668,20 @@ def mh_tick():
 
 
 def start_self_update(chat):
-    u = state.get('upd') or check_update()
-    data = fetch(raw_url('install.sh'), 120, binary=True)
-    if u.get('sha') and hashlib.sha256(data).hexdigest() != u['sha']:
-        raise RuntimeError('контрольная сумма install.sh не совпала с VERSION — файл повреждён или ещё '
-                           'не обновился на GitHub, попробуйте через пару минут')
+    # Сумму берём свежую: с прошлой проверки на GitHub могли выложить новую версию. Сразу после выкладки GitHub
+    # несколько минут может отдавать VERSION и install.sh от разных версий — тогда ждём и пробуем ещё.
+    for n in range(4):
+        if n:
+            time.sleep(20)
+        u = check_update()
+        data = fetch(raw_url('install.sh'), 120, binary=True)
+        if not u.get('sha') or hashlib.sha256(data).hexdigest() == u['sha']:
+            break
+    else:
+        raise RuntimeError('GitHub ещё отдаёт файлы от разных версий (так бывает минут пять после выкладки). '
+                           'Нажмите «Обновить» ещё раз через несколько минут')
+    if vtuple(u['latest']) <= vtuple(BOT_VERSION):
+        raise RuntimeError(f'на GitHub {u["latest"]}, у вас {BOT_VERSION} — обновлять нечего')
     os.makedirs(UPDATE_DIR, exist_ok=True)
     path = os.path.join(UPDATE_DIR, 'install.sh')
     with open(path, 'wb') as f:
