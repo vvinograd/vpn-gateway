@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Telegram-бот для VPN-шлюза: mihomo + WireGuard + MikroTik.
 # Только стандартная библиотека Python, внешних зависимостей нет.
-BOT_VERSION = '2.13.3'   # подставляется build.sh из файла VERSION
+BOT_VERSION = '2.15.1'   # подставляется build.sh из файла VERSION
 import base64
 import calendar
 import collections
@@ -2541,7 +2541,8 @@ def snapshot(v):
     return {'interval': v['interval'], 'tolerance': v['tolerance'], 'excluded': sorted(v['excluded']),
             'routing': v.get('routing', 'all'), 'rules_direct': list(v.get('rules_direct', [])),
             'rules_proxy': list(v.get('rules_proxy', [])), 'svc': dict(sorted((v.get('svc') or {}).items())),
-            'list_svc': sorted(v.get('list_svc', LIST_DEFAULT)), 'zt': zt_keys(), 'fmt': CFG_FORMAT}
+            'list_svc': sorted(v.get('list_svc', LIST_DEFAULT)), 'zt': zt_keys(), 'fmt': CFG_FORMAT,
+            **({'tor_mode': tor_mode(v)} if tor_mode(v) != 'vpn' else {})}
 
 
 ROUTING = {
@@ -2603,6 +2604,12 @@ def vpn():
 
 
 def vpn_migrate(v):
+    if 'tor_block' in v:                          # 2.14 умел только запрет
+        with lock:
+            for x in (v, v.get('applied') or {}):
+                if x.pop('tor_block', None):
+                    x['tor_mode'] = 'block'
+            save_state()
     if 'svc' not in v:
         with lock:
             v['svc'] = {}
@@ -2666,6 +2673,195 @@ def target_rule(t, out):
     return f'IP-CIDR,{t},{out},no-resolve' if re.match(r'^\d', t) else f'DOMAIN-SUFFIX,{t},{out}'
 
 
+# ---------------- торренты: мимо VPN или запрет ----------------
+# Содержимое торрентов часто зашифровано, поэтому ищем не «слова» в пакетах, а сам способ работы: торрент-клиент
+# соединяется с сотнями голых IP (без имени сайта) на случайных портах. Такое отправляем напрямую
+# (выходит с адреса самого шлюза, а не зарубежного сервера) или не пускаем совсем. Сайты и приложения ходят по имени или на известные порты (списки ниже). Трекеры узнаём по именам.
+# «✏️ Исключения» проверяются раньше: свой сервер на необычном порту добавляют туда.
+# Имена трекеров: v2fly/domain-list-community, category-public-tracker (MIT).
+TOR_SUFFIX = (
+    '004430.xyz 0123456789nonexistent.com 213891.xyz adgk.net all4nothin.net anirena.com arabp2p.net augrains.com '
+    'bit-hdtv.com bitseduce.com biztorrents.com blackcats-games.net btracker.top buny.uk chouchou.club '
+    'demonii.com demonii.si dgj055.icu dler.com dler.org ehtracker.org explodie.org freerainbowtables.com '
+    'funfile.org gbitt.info genesis-sp.org itrus.su itzmx.com lain.moscow learnbits.me leet-tracker.moe '
+    'legittorrents.info mvgroup.org mywaifu.best nnm-club.cc nnm-club.info nyaatracker.com ohys.net ololosh.space '
+    'opentracker.xyz opentrackr.org peckservers.com peerfect.org pow7.com projectk.org searchtor.to '
+    'seeders-paradise.org shnflac.net shubt.net siambt.com sktorrent.eu t-ru.org theplace.bz therarbg.to '
+    'thetradersden.org torrent.eu.org torrentonline.cc torrentsmd.me torrentsnipe.info tracker.bz tracker.eu.org '
+    'tracker.nyaa.net tracker.okade.pro tracker810.xyz tracktor.in tribalmixes.com tvnihon.com '
+    'worldboxingvideoarchive.com xwt-classics.net zer0day.ch zhuqiy.com zone-torrent.net ').split()
+TOR_HOSTS = (
+    '0d.kebhana.mx 1337.abcvg.info 60-fps.org 6ahddutb1ucc3cp.ru admin.52ywp.com alltorrents.net '
+    'bittorrent-tracker.e-n-c-r-y-p-t.net bittorrent.kali.org bluebird-hd.org bt.beatrice-raws.org '
+    'bt.edwardk.info bt.poletracker.org bt.svao-ix.ru bt.zlofenix.org bt1.archive.org bt1.xxxxbt.cc '
+    'bt2.archive.org bt2.edwardk.info bttracker.debian.org chihaya.toss.li data-bg.net dht.bt251.com '
+    'dht.ftorrent.com dht.libtorrent.org dht.transmissionbt.com dht.wifi.pps.univ-paris-diderot.fr evan.im '
+    'exodus.desync.com glotorrents.pw h4.trakx.nibba.trade home.yxgz.club irrenhaus.dyndns.dk isk.richardsw.club '
+    'kolankoalastree.newtrackon.co.nz mail.segso.net martin-gebhardt.eu ns575949.ip-51-222-82.net '
+    'open.free-tracker.ga open.ftorrent.com open.stealth.si open.touki.ru open.tracker.cl open.trackerlist.xyz '
+    'opentracker.cc prx.concen.org retracker.211.ru retracker.akado-ural.ru retracker.baikal-telecom.net '
+    'retracker.gorcomnet.ru retracker.hotplug.ru retracker.hq.ertelecom.ru retracker.ip.ncnet.ru '
+    'retracker.joxnet.ru retracker.lanta-net.ru retracker.lanta.me retracker.local retracker.mgts.by '
+    'retracker.nts.su retracker.seven-sky.net retracker.sevstar.net retracker.spark-rostov.ru '
+    'retracker.telecom.by retracker.x2k.ru retracker01-msk-virt.corbina.net router.bittorrent.com '
+    'router.bt.ouinet.work router.utorrent.com seedpeer.net share.hkg-fansub.info su-data.com t.btcland.xyz '
+    't.overflow.biz t1.hloli.org tc.animereactor.ru tehconnection.eu tk.mabo.ltd torrent.arjlover.net '
+    'torrent.fedoraproject.org torrent.hificode.in torrent.mp3quran.net torrent.opiums.eu '
+    'torrent.tracker.durukanbal.com torrent.ubuntu.com torrentclub.space torrentclub.tech torrents.artixlinux.org '
+    'tr.abir.ga tr.doogh.club tr.highstar.shop tr.nyacat.pw tr.qfruiti.in tr.torland.ga tr3.ysagin.top '
+    'tr4ck3r.duckdns.org track3r.site tracker.23794.top tracker.6ahddutb1ucc3cp.ru tracker.7471.top '
+    'tracker.aburaya.live tracker.ali213.net tracker.alt.cx tracker.anibt.net tracker.anonwebz.xyz '
+    'tracker.auctor.tv tracker.bittor.pw tracker.blazing.de tracker.breizh.pm tracker.bt-hash.com '
+    'tracker.btzoo.eu tracker.bunk.im tracker.chaoz.li tracker.cn.nyaa.net tracker.corpscorp.online '
+    'tracker.dhitechnical.com tracker.dix.tf tracker.dmcomic.org tracker.doko.moe tracker.ducks.party '
+    'tracker.dump.cl tracker.edkj.club tracker.evergarden.uk tracker.fansub.id tracker.fatkhoala.org '
+    'tracker.filemail.com tracker.foreverpirates.co tracker.gcrreen.xyz tracker.gcvchp.com '
+    'tracker.gigatorrents.ws tracker.gmi.gd tracker.halfchub.club tracker.hdarea.club tracker.hismz.cn '
+    'tracker.ilibr.org tracker.internetwarriors.net tracker.ipfsscan.io tracker.ipv6tracker.org tracker.iro.moe '
+    'tracker.ixuexi.click tracker.kali.org tracker.keepfrds.com tracker.kitaujisub.site tracker.linkomanija.org '
+    'tracker.lintk.me tracker.minglong.org tracker.monikadesign.uk tracker.moviesdb.top tracker.moxing.party '
+    'tracker.nekomi.cn tracker.novaopcj.eu.org tracker.nucozer-tracker.ml tracker.nyaa.vc tracker.opentracker.se '
+    'tracker.opentrackr.com tracker.openwebtorrent.com tracker.openzim.org tracker.orsvarn.com '
+    'tracker.picotorrent.one tracker.piggo.me tracker.playground.ru tracker.pmman.tech tracker.privateseedbox.xyz '
+    'tracker.pussytorrents.org tracker.qingwapt.org tracker.qu.ax tracker.renfei.net tracker.sbsub.com '
+    'tracker.segso.net tracker.shittyurl.org tracker.sigterm.xyz tracker.skynetcloud.site tracker.startwork.cv '
+    'tracker.su-data.com tracker.t-rb.org tracker.tallpenguin.org tracker.theoks.net tracker.thinelephant.org '
+    'tracker.torrentbytes.net tracker.torrentleech.org tracker.torrents.observer tracker.trancetraffic.com '
+    'tracker.transfur.org tracker.tryhackx.org tracker.tvgc.win tracker.vanitycore.co tracker.waaa.moe '
+    'tracker.webtorrent.dev tracker.wildkat.net tracker.x4w.co tracker.xdvdz.com tracker.xiaoduola.xyz '
+    'tracker.xn--djrq4gl4hvoi.top tracker.yume-hatsuyuki.moe tracker.zond.org tracker.zum.bi '
+    'ttk2.nbaonlineservice.com udp-tracker.shittyurl.org xtremewrestlingtorrents.net ').split()
+TOR_PORTS = '6881-6999/1337/2710/51413'          # обычные порты торрентов — действует и для имён
+TOR_TCP_OK = ('20-22/25/43/53/80/110/119/143/389/443/465/500/554/587/636/853/873/989-995/1194/1433/1521/1701/1723/'
+              '1883/1935/2052-2053/2082-2083/2086-2087/2095-2096/2222/3000/3128/3306/3389/3478-3481/4244/5000-5001/'
+              '5060-5061/5222-5228/5242-5243/5432/5900-5901/5938/6568/7070/8000-8010/8080-8090/8291/8443-8444/'
+              '8728-8729/8880-8888/9000/9443/10443/21114-21119/27015-27050/50318/59234')
+TOR_UDP_OK = ('53/80/123/443/500/1194/1701/3074/3389/3478-3500/4244/4379-4380/4500/5004/5060-5061/5242-5243/7985-7987/'
+              '8801-8810/9000/9785/10000/16384-16472/19294-19344/21116-21119/26500-26501/27000-27100/34784/45395/'
+              '50318/51820-51830/59234')
+TOR_TG = ('91.108.4.0/22', '91.108.8.0/21', '91.108.16.0/21', '91.108.56.0/22', '149.154.160.0/20', '91.105.192.0/23',
+          '185.76.151.0/24', '95.161.64.0/20')  # звонки Telegram идут на его адреса по случайным портам
+
+
+TOR_MODES = {'vpn': ('🔒 Как весь трафик', 'как весь трафик', 'торренты не выделяются и могут уйти через зарубежный сервер'),
+             'direct': ('🇷🇺 Напрямую, мимо VPN', 'напрямую', 'выходят с адреса самого шлюза, зарубежный сервер не при чём'),
+             'block': ('🚫 Заблокировать', 'заблокированы', 'не работают ни через VPN, ни напрямую')}
+
+
+def tor_mode(v):
+    return v.get('tor_mode') if v.get('tor_mode') in TOR_MODES else 'vpn'
+
+
+def tor_rules(v):
+    mode = tor_mode(v)
+    if mode == 'vpn':
+        return []
+    out = 'DIRECT' if mode == 'direct' else 'REJECT'
+
+    def bare(net, ports):
+        ps = ports.split('/')                    # mihomo принимает не больше 28 диапазонов в одном условии
+        no = ''.join(f',(NOT,((DST-PORT,{"/".join(ps[i:i + 25])})))' for i in range(0, len(ps), 25))
+        no += ''.join(f',(NOT,((IP-CIDR,{x},no-resolve)))' for x in TOR_TG) if net == 'UDP' else ''
+        return f'AND,((NETWORK,{net}),(NOT,((DOMAIN-REGEX,.))){no}),{out}'
+    return ([f'DOMAIN-SUFFIX,{d},{out}' for d in TOR_SUFFIX] + [f'DOMAIN,{d},{out}' for d in TOR_HOSTS]
+            + [f'DST-PORT,{TOR_PORTS},{out}', bare('TCP', TOR_TCP_OK), bare('UDP', TOR_UDP_OK)])
+
+
+def scr_tor(uid, note=''):
+    cur = tor_mode(vpn())
+    lines = ['🧲 <b>Торренты</b>', '', 'Куда отправлять торренты клиентов:', '']
+    lines += [f'{"✅" if k == cur else "▫️"} <b>{t}</b> — {d}' for k, (t, _, d) in TOR_MODES.items()]
+    lines += ['', 'Бот узнаёт торренты по трекерам, обычным портам и соединениям с голыми IP на случайных портах. '
+              'Кто качал, не записывает.', '']
+    if cur == 'block':
+        lines.append('⚠️ Может задеть часть онлайн-игр и подключения к своим серверам по IP на необычном порту. Такой IP '
+                     'добавьте в «✏️ Исключения» — он пройдёт.')
+    else:
+        lines.append('⚠️ «Напрямую» — жалобы на торренты придут на адрес этого шлюза. Вместе с ними мимо VPN пойдут часть '
+                     'игр, звонков и своих серверов по IP на необычном порту. Нужен через VPN — добавьте IP в «✏️ Исключения».')
+    if note:
+        lines += ['', note]
+    return '\n'.join(lines), [[btn(('✅ ' if k == cur else '') + t, f'tor:{k}')] for k, (t, _, _d) in TOR_MODES.items()] + [
+        [btn('✏️ Исключения', 'swe'), btn('⬅️ Маршрутизация', 'swr')]]
+
+
+TOR_ASK_EVERY = 14 * 86400
+tor_rt = {'start': time.time(), 'try': 0}
+
+
+def gw_country():
+    """Страна, с адреса которой шлюз выходит «напрямую» ('RU', 'LV'…), или '' — узнать не вышло."""
+    try:
+        req = urllib.request.Request('https://www.cloudflare.com/cdn-cgi/trace', headers={'User-Agent': 'curl/8.5'})
+        m = re.search(r'^loc=([A-Z]{2})$', direct_opener.open(req, timeout=8).read(4000).decode(), re.M)
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+def tor_offer_tick(now=None):
+    """Торренты идут как весь трафик — через две минуты после запуска предложить владельцу увести их одной кнопкой."""
+    now = now or time.time()
+    if now - tor_rt['start'] < 120 or now - tor_rt['try'] < 600 or state.get('tor_no') or inc() \
+            or now - state.get('tor_ask', 0) < TOR_ASK_EVERY:
+        return
+    tor_rt['try'] = now
+    v = vpn()
+    if tor_mode(v) != 'vpn' or vpn_dirty(v):
+        return
+    cc = gw_country()
+    text = ('🧲 <b>Торренты клиентов сейчас могут идти через зарубежный сервер</b>\n\nТам за них приходят жалобы '
+            'правообладателей, и хостер может отключить сервер. ')
+    kb = [[btn('🚫 Заблокировать торренты', 'tor:block')]]
+    if cc and cc != 'RU':
+        text += 'Этот шлюз сам стоит за границей, поэтому помогает только запрет.'
+    else:
+        text += ('Могу пустить их напрямую: они пойдут с адреса самого шлюза, и жалобы, если будут, придут на него. '
+                 'Если это интернет компании, лучше заблокировать.')
+        kb.insert(0, [btn('🇷🇺 Пустить напрямую, мимо VPN', 'tor:direct')])
+    text += '\n\nПо нажатию сделаю всё сам, VPN прервётся на 5–10 секунд.'
+    kb.append([btn('🙅 Не предлагать', 'tor:no'), btn('✔️ Позже', 'ok')])
+    if raw_send(OWNER, gw_prefix(text), kb, ttl_kind='keep'):
+        with lock:
+            state['tor_ask'] = now
+            save_state()
+
+
+def handle_tor(uid, data, chat, mid):
+    v, want = vpn(), data[4:]
+    if want == 'no':
+        with lock:
+            state['tor_no'] = True
+            save_state()
+        return scr_tor(uid, 'Больше не предлагаю. Поменять можно здесь.')
+    was = tor_mode(v)
+    if want not in TOR_MODES or want == was:
+        return scr_tor(uid)
+    if vpn_dirty(v):
+        return scr_tor(uid, '⚠️ В маршрутизации есть неприменённые изменения. Сначала примените или отмените их там.')
+    edit(chat, mid, '⏳ Применяю, VPN прервётся на 5–10 секунд…')
+    with lock:
+        v['tor_mode'] = want
+        save_state()
+    try:
+        apply_vpn_config(v)
+    except Exception as ex:
+        with lock:
+            v['tor_mode'] = was
+            save_state()
+        return scr_tor(uid, f'🔴 Не удалось применить, оставил как было: <code>{h(str(ex))[:300]}</code>')
+    time.sleep(5)
+    if v['mode'] == 'priority' and not v['manual']:
+        try:
+            prio_tick(force=True)
+        except Exception as ex:
+            log('торренты, порядок серверов:', ex)
+    what = f'торренты теперь: {TOR_MODES[want][1]}'
+    add_event(f'{admin_name(uid)}: {what}')
+    notify('actions', f'👤 {h(admin_name(uid))}: {what}', exclude=uid)
+    return scr_tor(uid, '✅ Готово.')
+
+
 def build_managed(v):
     """Блоки конфига mihomo, которыми управляет бот: базы geo, DNS, группы, правила."""
     r = v.get('routing', 'all')
@@ -2723,6 +2919,7 @@ def build_managed(v):
     rules += [target_rule(t, SELECT_GROUP) for t in v.get('rules_proxy', [])]
     rules += [target_rule(t, 'DIRECT') for t in v.get('rules_direct', [])]
     rules += [x + ',DIRECT' + (',no-resolve' if x.startswith('IP-') else '') for x in RU_APPS_DIRECT]
+    rules += tor_rules(v)                         # после исключений владельца, до всего остального
     rules += zt_rules
     for key, pid in svc.items():
         rules += [f'{x.split(",")[0]},{x.split(",")[1]},VIA-{pid}' + (',no-resolve' if x.endswith('no-resolve') else '')
@@ -4820,6 +5017,7 @@ def scr_sw_route(uid, note=''):
     kb.append([btn('✏️ Исключения', 'swe'), btn('🎯 Сервисы через подписку', 'svs')])
     kb.append([btn('🔎 Куда идёт сайт', 'site'), btn('🚀 zapret' + (' ✅' if (state.get('zt') or {}).get('on') else ''),
                                                     'zt')])
+    kb.append([btn('🧲 Торренты: ' + TOR_MODES[tor_mode(v)][1], 'tor')])
     if vpn_dirty(v):
         kb.append([btn('✅ Применить', 'swapply:r'), btn('↩️ Отменить', 'swreset:r')])
     kb.append([btn('⬅️ Настройки', 'set'), btn('🏠 Меню', 'menu')])
@@ -10912,6 +11110,7 @@ def block_loop():
             idle_weekly()
             proto_tick()
             at_offer_tick()
+            tor_offer_tick()
         except Exception:
             log('block_loop:', traceback.format_exc())
         time.sleep(30)
@@ -13344,7 +13543,7 @@ def handle_box(uid, data, chat, mid):
     return scr_box(uid)
 
 
-SCREENS = {'box': scr_box, 'wk7': scr_week, 'exm': scr_exam, 'ntl': scr_quiet, 'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
+SCREENS = {'tor': scr_tor, 'box': scr_box, 'wk7': scr_week, 'exm': scr_exam, 'ntl': scr_quiet, 'blk': scr_block, 'pnl': scr_panel, 'prt': scr_proto, 'wgops': scr_wg_ops, 'svm': scr_svcmon, 'menu': scr_menu, 'status': scr_status, 'servers': scr_servers, 'traffic': scr_traffic,
            'manage': scr_manage, 'notif': scr_notif, 'admins': scr_admins, 'log': scr_log,
            'set': scr_settings, 'em': scr_email, 'subs': scr_subs, 'srv': scr_srv,
            'srvthr': scr_srv_thr, 'vs': scr_vs, 'os': scr_os, 'bk': scr_bk, 'cl': scr_clean, 'wg': scr_wg, 'wgep': scr_wg_ep, 'wgstat': scr_wg_stat, 'swr': scr_sw_route, 'swl': scr_sw_list, 'diag': scr_diag, 'swe': scr_sw_exc, 'svs': scr_svc, 'sw': scr_sw, 'sws': scr_sw_srv, 'swp': scr_sw_prio,
@@ -14156,6 +14355,7 @@ def handle_sw(uid, data, chat, mid):
             v['tolerance'] = a.get('tolerance', v['tolerance'])
             v['excluded'] = list(a.get('excluded', v['excluded']))
             v['routing'] = a.get('routing', v.get('routing', 'all'))
+            v['tor_mode'] = a.get('tor_mode', 'vpn')
             v['rules_direct'] = list(a.get('rules_direct', v.get('rules_direct', [])))
             v['rules_proxy'] = list(a.get('rules_proxy', v.get('rules_proxy', [])))
             v['svc'] = dict(a.get('svc', v.get('svc', {})))
@@ -14598,6 +14798,8 @@ def handle_callback(cq):
             text, kb = scr_upd(uid) if data == 'upd' else handle_upd(uid, data, chat, mid)
         elif data.startswith('os:'):
             text, kb = handle_os(uid, data, chat, mid)
+        elif data.startswith('tor:'):
+            text, kb = handle_tor(uid, data, chat, mid)
         elif data.startswith('blk:'):
             text, kb = handle_blk(uid, data, chat, mid)
         elif data.startswith('pnl:'):
